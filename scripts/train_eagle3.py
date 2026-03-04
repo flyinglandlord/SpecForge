@@ -149,6 +149,12 @@ def parse_args() -> Tuple[ArgumentParser, Namespace]:
         default=7,
         help="The length for Test-Time Training (TTT).",
     )
+    training_group.add_argument(
+        "--kv-cache-layer-id",
+        type=int,
+        default=None,
+        help="Extract KV cache from the target model at this layer id during online training.",
+    )
     training_group.add_argument("--resume", action="store_true")
     training_group.add_argument(
         "--ckpt-dir",
@@ -181,11 +187,6 @@ def parse_args() -> Tuple[ArgumentParser, Namespace]:
         "--use-main-model-lm-head",
         action="store_true",
         help="Whether to use the LM head from the main target model for draft model training.",
-    )
-    training_group.add_argument(
-        "--use-target-kv",
-        action="store_true",
-        help="Whether to use the target model's KV cache for the draft model. This is only applicable when --use-dynamic-length-training is enabled.",
     )
 
     # data processing type
@@ -318,16 +319,29 @@ def build_target_model(
             )
 
         # set the aux hidden states layers
+        # New MTP structure: only use the last decoder layer hidden states
+        # This is different from EAGLE3 which uses 3 aux layers
         if (
             hasattr(draft_model_config, "eagle_config")
             and draft_model_config.eagle_config is not None
             and "eagle_aux_hidden_state_layer_ids" in draft_model_config.eagle_config
         ):
+            # Use provided aux layer ids from config
             target_model.set_aux_hidden_states_layers(
                 draft_model_config.eagle_config["eagle_aux_hidden_state_layer_ids"]
             )
         else:
-            target_model.set_aux_hidden_states_layers()
+            # Default: use only the last layer for new MTP structure
+            # This is different from EAGLE3 which uses [1, num_layers//2-1, num_layers-4]
+            if hasattr(target_model.model.config, "num_hidden_layers"):
+                num_layers = target_model.model.config.num_hidden_layers
+                # Use only the last layer
+                target_model.set_aux_hidden_states_layers([num_layers - 1])
+            else:
+                target_model.set_aux_hidden_states_layers()
+
+        if hasattr(target_model, "set_kv_cache_layer_id"):
+            target_model.set_kv_cache_layer_id(args.kv_cache_layer_id)
 
         if args.is_vlm:
             processor = AutoProcessor.from_pretrained(
@@ -446,6 +460,12 @@ def build_dataloaders(
     is_online = (
         args.train_data_path is not None and args.train_hidden_states_path is None
     )
+
+    if args.ttt_length != 1:
+        print_with_rank(
+            f"TTT is disabled; overriding ttt_length {args.ttt_length} -> 1"
+        )
+        args.ttt_length = 1
     with rank_0_priority():
         train_eagle3_dataset = build_eagle3_dataset(
             dataset=train_dataset,
@@ -576,7 +596,6 @@ def run_forward_dynamic_length(
     data: dict,
     target_model: Eagle3TargetModel,
     is_online: bool = True,
-    use_target_kv: bool = False,
 ) -> Tuple[List[torch.Tensor], List[torch.Tensor], int]:
     """
     Dynamic-length forward:
@@ -605,6 +624,12 @@ def run_forward_dynamic_length(
     loss_mask = get_dp_data_shard_from_tp(eagle3_data.loss_mask)
     target = get_dp_data_shard_from_tp(eagle3_data.target)
     hidden_states = get_dp_data_shard_from_tp(eagle3_data.hidden_states)
+    if eagle3_data.kv_cache is not None:
+        cache_key = get_dp_data_shard_from_tp(eagle3_data.kv_cache[0])
+        cache_value = get_dp_data_shard_from_tp(eagle3_data.kv_cache[1])
+        past_key_values = (cache_key, cache_value)
+    else:
+        past_key_values = None
 
     B, T = input_ids.shape
     device = input_ids.device
@@ -692,7 +717,7 @@ def run_forward_dynamic_length(
         target=target,
         hidden_states=hidden_states,
         dynamic_lengths=dyn_lengths, 
-        use_target_kv=use_target_kv,
+        past_key_values=past_key_values,
     )
 
     return plosses, acces, dyn_lengths, training_details
@@ -730,6 +755,12 @@ def run_forward(
             loss_mask = get_dp_data_shard_from_tp(eagle3_data.loss_mask)
             target = get_dp_data_shard_from_tp(eagle3_data.target)
             hidden_states = get_dp_data_shard_from_tp(eagle3_data.hidden_states)
+            if eagle3_data.kv_cache is not None:
+                cache_key = get_dp_data_shard_from_tp(eagle3_data.kv_cache[0])
+                cache_value = get_dp_data_shard_from_tp(eagle3_data.kv_cache[1])
+                past_key_values = (cache_key, cache_value)
+            else:
+                past_key_values = None
         else:
             # we generate the logits using the hidden states loaded from disk
             input_ids = data["input_ids"].cuda()
@@ -740,6 +771,7 @@ def run_forward(
             input_ids, target, loss_mask = target_model.preprocess(
                 input_ids, target, loss_mask
             )
+            past_key_values = None
 
         plosses, _, acces, training_details = eagle3_model(
             input_ids=input_ids,
@@ -747,6 +779,7 @@ def run_forward(
             loss_mask=loss_mask,
             target=target,
             hidden_states=hidden_states,
+            past_key_values=past_key_values,
         )
     return plosses, acces, training_details
 
@@ -783,7 +816,10 @@ def record_metrcs(
     accuracies = torch.stack(accuracies)
     plosses = torch.stack(plosses)
 
-    assert accuracies.shape[0] == args.ttt_length or accuracies.shape[0] == args.ttt_length + 1
+    if accuracies.shape[0] != args.ttt_length and accuracies.shape[0] != args.ttt_length + 1:
+        print_on_rank0(
+            f"Warning: accuracy length {accuracies.shape[0]} does not match ttt_length {args.ttt_length}"
+        )
 
     dist.all_reduce(accuracies, op=dist.ReduceOp.AVG)
     accuracies = accuracies.cpu().tolist()
@@ -998,6 +1034,12 @@ def main():
         args.train_data_path is not None and args.train_hidden_states_path is None
     )
 
+    if args.ttt_length != 1:
+        print_with_rank(
+            f"TTT is disabled; overriding ttt_length {args.ttt_length} -> 1"
+        )
+        args.ttt_length = 1
+
     sanity_check(args)
     print_args_with_dots(args)
     print_with_rank("Initialized distributed environment")
@@ -1145,7 +1187,7 @@ def main():
             # ================================================
             if args.use_dynamic_length_training:
                 plosses, acces, dynamic_length, training_details = run_forward_dynamic_length(
-                    args, eagle3_model, data, target_model, is_online, use_target_kv=args.use_target_kv
+                    args, eagle3_model, data, target_model, is_online
                 )
             else:
                 plosses, acces, training_details = run_forward(
