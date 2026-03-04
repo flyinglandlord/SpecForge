@@ -277,12 +277,14 @@ class LlamaAttention(nn.Module):
 
         kv_seq_len = key_states.shape[-2]
         if past_key_value is not None:
-            kv_seq_len += past_key_value[0].shape[-2]
+            current_length = past_key_value[0].shape[2]
+            kv_seq_len += current_length
         cos, sin = self.rotary_emb(value_states, seq_len=kv_seq_len)
         query_states, key_states = apply_rotary_pos_emb(query_states, key_states, cos, sin, position_ids)
-
+        
         if past_key_value is not None:
             # reuse k, v, self_attention
+            current_length = past_key_value[0].shape[2]
             key_states = torch.cat([past_key_value[0], key_states], dim=2)
             value_states = torch.cat([past_key_value[1], value_states], dim=2)
 
@@ -426,7 +428,6 @@ class LlamaDecoderLayeremb(nn.Module):
 
         hidden_states = self.hidden_norm(hidden_states)
         input_emb = self.input_layernorm(input_emb)
-
         hidden_states = torch.cat((input_emb, hidden_states), dim=-1)
 
 
@@ -612,6 +613,7 @@ class Model(nn.Module):
         if past_key_values is not None:
             past_key_values_length = past_key_values[0][0].shape[2]
             seq_length_with_past = seq_length_with_past + past_key_values_length
+        
         if position_ids is None:
             device = hidden_states.device if hidden_states is not None else inputs_embeds.device
             position_ids = torch.arange(
@@ -667,7 +669,7 @@ class Model(nn.Module):
         self.stable_kv = None
 
     @torch.no_grad()
-    def topK_genrate(self, hidden_states, input_ids, head, logits_processor, unk_head_softmax=False):
+    def topK_genrate(self, hidden_states, input_ids, head, logits_processor, unk_head_softmax=False, target_kv=None):
 
         input_ids = input_ids.to(hidden_states.device)
         total_tokens = self.total_tokens
@@ -681,20 +683,27 @@ class Model(nn.Module):
         ss_token = []
         ss_logits_list = []
 
-        input_ids = input_ids[:, 1:]
+        if target_kv is None:
+            input_ids = input_ids[:, 1:]
         input_ids = input_ids.to(hidden_states.device)
 
         len_posi = input_ids.shape[1]
         self.reset()
 
-        # with Timer("draft many"):
-        if hasattr(self, "stable_kv") and self.stable_kv is not None:
+        # When using target_kv, copy it as initial past_key_values (chain-based, no stable_kv)
+        if target_kv is not None:
+            past_key_values = target_kv
+            out_hidden, past_key_values = self(hidden_states, input_ids=input_ids,
+                                               past_key_values=past_key_values, use_cache=True)
+            # Do NOT maintain stable_kv when using target_kv mode
+        elif hasattr(self, "stable_kv") and self.stable_kv is not None:
             kv_len = self.stable_kv[0][0].shape[2]
             out_hidden, past_key_values = self(hidden_states, input_ids=input_ids[:, kv_len:],
                                                past_key_values=self.stable_kv, use_cache=True)
+            self.stable_kv = past_key_values
         else:
             out_hidden, past_key_values = self(hidden_states, input_ids=input_ids, use_cache=True)
-        self.stable_kv = past_key_values
+            self.stable_kv = past_key_values
         last_hidden = out_hidden[:, -1]
 
         # last_headout = head(last_hidden)

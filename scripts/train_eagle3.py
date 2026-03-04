@@ -182,6 +182,11 @@ def parse_args() -> Tuple[ArgumentParser, Namespace]:
         action="store_true",
         help="Whether to use the LM head from the main target model for draft model training.",
     )
+    training_group.add_argument(
+        "--use-target-kv",
+        action="store_true",
+        help="Whether to use the target model's KV cache for the draft model. This is only applicable when --use-dynamic-length-training is enabled.",
+    )
 
     # data processing type
     optimization_group = parser.add_argument_group("optimization")
@@ -571,6 +576,7 @@ def run_forward_dynamic_length(
     data: dict,
     target_model: Eagle3TargetModel,
     is_online: bool = True,
+    use_target_kv: bool = False,
 ) -> Tuple[List[torch.Tensor], List[torch.Tensor], int]:
     """
     Dynamic-length forward:
@@ -686,6 +692,7 @@ def run_forward_dynamic_length(
         target=target,
         hidden_states=hidden_states,
         dynamic_lengths=dyn_lengths, 
+        use_target_kv=use_target_kv,
     )
 
     return plosses, acces, dyn_lengths, training_details
@@ -1138,7 +1145,7 @@ def main():
             # ================================================
             if args.use_dynamic_length_training:
                 plosses, acces, dynamic_length, training_details = run_forward_dynamic_length(
-                    args, eagle3_model, data, target_model, is_online
+                    args, eagle3_model, data, target_model, is_online, use_target_kv=args.use_target_kv
                 )
             else:
                 plosses, acces, training_details = run_forward(

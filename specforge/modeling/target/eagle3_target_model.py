@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import torch
 import torch.distributed as dist
@@ -32,6 +32,8 @@ class Eagle3TargetOutput:
     input_ids: torch.Tensor
     attention_mask: torch.Tensor
     last_hidden_states: Optional[torch.Tensor] = None
+    # KV cache from target model for draft to reuse
+    past_key_values: Optional[Tuple] = None
 
 
 class Eagle3TargetModel(ABC):
@@ -65,9 +67,16 @@ class Eagle3TargetModel(ABC):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         loss_mask: torch.Tensor,
+        use_target_kv: bool = False,
     ) -> Eagle3TargetOutput:
         """
         Generate the eagle3 data from the target model.
+
+        Args:
+            input_ids: Input token ids
+            attention_mask: Attention mask
+            loss_mask: Loss mask
+            use_target_kv: If True, return KV cache from target model for draft to reuse
         """
 
     def set_aux_hidden_states_layers(
@@ -96,9 +105,10 @@ class Eagle3TargetModel(ABC):
 
 class HFEagle3TargetModel(Eagle3TargetModel):
 
-    def __init__(self, model: nn.Module):
+    def __init__(self, model: nn.Module, target_kv_layer: Optional[int] = -1):
         super().__init__()
         self.model = model
+        self.target_kv_layer = target_kv_layer  # -1 means last layer
 
     @classmethod
     def from_pretrained(
@@ -107,6 +117,7 @@ class HFEagle3TargetModel(Eagle3TargetModel):
         torch_dtype: torch.dtype = None,
         device: str = None,
         cache_dir: Optional[str] = None,
+        target_kv_layer: Optional[int] = -1,
         **kwargs,
     ) -> "HFEagle3TargetModel":
         """
@@ -132,7 +143,7 @@ class HFEagle3TargetModel(Eagle3TargetModel):
             **device_kwargs,
             **kwargs,
         )
-        return cls(target_model)
+        return cls(target_model, target_kv_layer=target_kv_layer)
 
     def _get_transformer_layers(self):
         """
@@ -158,13 +169,21 @@ class HFEagle3TargetModel(Eagle3TargetModel):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         loss_mask: torch.Tensor,
+        use_target_kv: bool = False,
     ) -> Eagle3TargetOutput:
         """
         Optimized HF backend:
         Instead of returning all hidden states (memory heavy), we use forward hooks
         to capture only the specific layers required by Eagle3.
+
+        Args:
+            input_ids: Input token ids
+            attention_mask: Attention mask
+            loss_mask: Loss mask
+            use_target_kv: If True, return KV cache from target model for draft to reuse
         """
         captured_states = {}
+        captured_kv = None
         handles = []
 
         def get_hook(layer_idx):
@@ -179,12 +198,22 @@ class HFEagle3TargetModel(Eagle3TargetModel):
 
             return hook
 
+        def get_kv_hook(layer_idx):
+            def hook(module, input, output):
+                # Capture KV cache from the specified layer
+                if isinstance(output, tuple) and len(output) >= 2:
+                    # output[1] is the present_key_value
+                    nonlocal captured_kv
+                    captured_kv = output[1]
+
+            return hook
+
         # Locate the transformer layers ModuleList
         layers = self._get_transformer_layers()
 
         target_indices = self.aux_hidden_states_layers
 
-        # Register hooks
+        # Register hooks for hidden states
         for idx in target_indices:
             # Ensure index is within bounds
             if 0 <= idx < len(layers):
@@ -194,6 +223,18 @@ class HFEagle3TargetModel(Eagle3TargetModel):
                     f"Layer index {idx} out of bounds for model with {len(layers)} layers."
                 )
 
+        # Register hook for KV cache if needed
+        if use_target_kv:
+            # Determine which layer to capture KV from
+            kv_layer_idx = self.target_kv_layer
+            if kv_layer_idx == -1:
+                kv_layer_idx = len(layers) - 1  # Last layer
+            elif kv_layer_idx < 0:
+                kv_layer_idx = len(layers) + kv_layer_idx
+
+            if 0 <= kv_layer_idx < len(layers):
+                handles.append(layers[kv_layer_idx].register_forward_hook(get_kv_hook(kv_layer_idx)))
+
         try:
             outputs = self.model(
                 input_ids=input_ids,
@@ -201,7 +242,7 @@ class HFEagle3TargetModel(Eagle3TargetModel):
                 output_hidden_states=False,
                 output_attentions=False,
                 output_router_logits=False,
-                use_cache=False,
+                use_cache=use_target_kv,
             )
             target = outputs.logits
         finally:
@@ -236,6 +277,7 @@ class HFEagle3TargetModel(Eagle3TargetModel):
             loss_mask=loss_mask,
             input_ids=input_ids,
             attention_mask=attention_mask,
+            past_key_values=((captured_kv[0], captured_kv[1]),) if use_target_kv and captured_kv is not None else None,
         )
 
 
@@ -426,6 +468,7 @@ class SGLangEagle3TargetModel(Eagle3TargetModel):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         loss_mask: torch.Tensor,
+        use_target_kv: bool = False,
     ) -> Eagle3TargetOutput:
         """
         return:
@@ -435,6 +478,8 @@ class SGLangEagle3TargetModel(Eagle3TargetModel):
                 - loss_mask: (1, seq_len)
                 - target: (1, seq_len, vocab_size) or (1, seq_len, hidden_size)
                 - hidden_states: (1, seq_len, hidden_size)
+
+        Note: use_target_kv is not yet supported for SGLang backend
         """
         data_cache, logits_list, aux_hidden_states_list, last_hidden_states_list = (
             self.extend(
@@ -498,6 +543,7 @@ class SGLangEagle3TargetModel(Eagle3TargetModel):
             input_ids=input_ids_out,
             attention_mask=attention_mask,
             last_hidden_states=last_hidden_states_out,
+            past_key_values=None,  # SGLang backend doesn't return KV cache yet
         )
 
 
@@ -533,13 +579,14 @@ class CustomEagle3TargetModel(Eagle3TargetModel):
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         loss_mask: torch.Tensor,
+        use_target_kv: bool = False,
     ) -> Eagle3TargetOutput:
         outputs = self.model(
             input_ids=input_ids,
             attention_mask=attention_mask,
             output_hidden_states=True,
             layers_to_output_hidden_states=self.aux_hidden_states_layers,
-            use_cache=False,
+            use_cache=use_target_kv,
         )
 
         # For custom backends, the model implementation is responsible for only
@@ -557,6 +604,7 @@ class CustomEagle3TargetModel(Eagle3TargetModel):
             loss_mask=loss_mask,
             input_ids=input_ids,
             attention_mask=attention_mask,
+            past_key_values=outputs.past_key_values if use_target_kv else None,
         )
 
 

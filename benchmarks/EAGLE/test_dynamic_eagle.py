@@ -103,7 +103,7 @@ baseline_model_device = "cuda:5"
 depth = 7
 base_model_path = "/data/chenjunyi/models/qwen3-8b"
 baseline_EAGLE_model_path = "/data/chenjunyi/models/qwen3-8b-eagle3"
-EAGLE_model_path = "/data/chenjunyi/project/SpecForge/outputs/qwen3-8b-eagle3-unkhead_only-dynamic-sharegpt/epoch_9_step_145000"
+EAGLE_model_path = "/data/chenjunyi/project/SpecForge/outputs/qwen3-8b-new-eagle3-sharegpt/epoch_9_step_150840"
 model = EaModel.from_pretrained(
     base_model_path=base_model_path,
     ea_model_path=EAGLE_model_path,
@@ -113,6 +113,7 @@ model = EaModel.from_pretrained(
     total_token=depth+1,
     depth=depth,
     top_k=1,
+    use_eagle3=True,
 )
 
 baseline_model = EaModel.from_pretrained(
@@ -124,6 +125,7 @@ baseline_model = EaModel.from_pretrained(
     total_token=depth+1,
     depth=depth,
     top_k=1,
+    use_eagle3=True,
 )
 tokenizer = AutoTokenizer.from_pretrained(base_model_path, use_fast=False)
 model.eval()
@@ -147,12 +149,13 @@ prompt_len = input_ids.shape[1]
 max_new_tokens = 2048
 
 # Generate with early exit hook and collect statistics
-output_ids, stats = model.eagenerate_with_unk_head(
+output_ids, stats = model.eagenerate_with_early_exit_hook(
     input_ids=input_ids.to(model_device),
     log=True,  # Important: set log=True to get statistics
     max_new_tokens=max_new_tokens,
     top_k=1,
     early_exit_hook=mtp_sampling_early_exit_hook,
+    use_target_kv=True,
 )
 
 print(tokenizer.decode(output_ids[0], skip_special_tokens=True))

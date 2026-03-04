@@ -220,6 +220,7 @@ class EaModel(nn.Module):
         log=False,
         is_llama3=False,
         early_exit_hook=None,  # Hook function to predict accept length for early exit
+        use_target_kv=False,  # Whether to use target KV reuse mode
     ):
         """
         Generate tokens with early exit hook for MTP module evaluation.
@@ -284,7 +285,7 @@ class EaModel(nn.Module):
         reset_tree_mode(self)
         # prefill
         draft_tokens, retrieve_indices, tree_mask, tree_position_ids, logits, hidden_state, sample_token, mtp_logits = initialize_tree(
-            input_ids, self, past_key_values, logits_processor, unk_head_softmax=False
+            input_ids, self, past_key_values, logits_processor, unk_head_softmax=False, use_target_kv=use_target_kv
         )
         new_token = 0
         max_length = max_length - self.ea_layer.total_tokens - 10
@@ -375,6 +376,7 @@ class EaModel(nn.Module):
                 hidden_state_new,
                 sample_p,
                 unk_head_softmax=False,
+                use_target_kv=use_target_kv,
             )
             # after_input_len = input_ids.shape[1]
             # print(before_input_len, after_input_len, predicted_accept_length, true_accept_length)
@@ -411,6 +413,7 @@ class EaModel(nn.Module):
         log=False,
         is_llama3=False,
         early_exit_hook=None,  # Hook function to predict accept length for early exit
+        use_target_kv=False,  # Whether to use target KV reuse mode
     ):
         """
         Generate tokens with early exit hook for MTP module evaluation.
@@ -475,7 +478,7 @@ class EaModel(nn.Module):
         reset_tree_mode(self)
         # prefill
         draft_tokens, retrieve_indices, tree_mask, tree_position_ids, logits, hidden_state, sample_token, mtp_logits = initialize_tree(
-            input_ids, self, past_key_values, logits_processor
+            input_ids, self, past_key_values, logits_processor, use_target_kv=use_target_kv
         )
         new_token = 0
         max_length = max_length - self.ea_layer.total_tokens - 10
@@ -564,7 +567,8 @@ class EaModel(nn.Module):
                 current_length_data,
                 self,
                 hidden_state_new,
-                sample_p
+                sample_p,
+                use_target_kv=use_target_kv
             )
             # after_input_len = input_ids.shape[1]
             # print(before_input_len, after_input_len, predicted_accept_length, true_accept_length)

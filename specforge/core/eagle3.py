@@ -59,17 +59,24 @@ class OnlineEagle3Model(Eagle3Model):
         draft_model: Eagle3DraftModel,
         length: int = 7,
         attention_backend="sdpa",
+        use_target_kv: bool = False,
+        target_kv_layer: Optional[int] = -1,  # -1 means last layer
     ):
         """
         Args:
             target_model: the target model to extract hidden states.
             draft_model: the draft model to be trained.
             length: TTT length, it means how many turns to unroll during TTT.
+            use_target_kv: If True, draft model reuses KV cache from target model instead of computing its own.
+                          This avoids redundant KV computation and focuses training on next-token prediction.
+            target_kv_layer: The layer index to use for KV cache. -1 means the last layer.
         """
         super().__init__()
         self.draft_model = draft_model
         self.length = length
         self.attention_backend = attention_backend
+        self.use_target_kv = use_target_kv
+        self.target_kv_layer = target_kv_layer
 
         if self.attention_backend == "usp":
             self.extract_func = EXTRACT_FUNC_DICT["basic"]
@@ -305,10 +312,21 @@ class OnlineEagle3Model(Eagle3Model):
         hidden_states: torch.Tensor,
         past_key_values: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         position_ids: Optional[torch.Tensor] = None,
+        use_target_kv: Optional[bool] = None,
         **kwargs,
     ) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], Dict[str, Any]]:
         """
         Online eagle model trainer with detailed logging.
+
+        Args:
+            input_ids: Input token ids
+            attention_mask: Attention mask
+            target: Target logits from target model
+            loss_mask: Loss mask
+            hidden_states: Hidden states from target model
+            past_key_values: KV cache from target model (used when use_target_kv=True)
+            position_ids: Position ids
+            use_target_kv: Override the instance's use_target_kv setting for this forward pass
 
         Returns:
             plosses: list of total losses per step (for backward)
@@ -316,6 +334,9 @@ class OnlineEagle3Model(Eagle3Model):
             acces: list of accuracies per step
             training_details: Dict containing detailed metrics (bce_loss, rank_loss, pdiff, etc.)
         """
+        # Resolve use_target_kv: argument takes precedence, then instance setting
+        _use_target_kv = use_target_kv if use_target_kv is not None else self.use_target_kv
+
         # Step 1: handle vocab size
         target_p_padded, position_mask = _compute_target_p_padded(
             target=target,
@@ -378,9 +399,20 @@ class OnlineEagle3Model(Eagle3Model):
         det_pdiffs = []
 
         global_input_ids = input_ids
-        
+
+        # Extract target KV if provided (for target KV reuse mode)
+        # past_key_values from target: ((K_layer, V_layer),) - single layer tuple
+        target_kv_full = None
+        if _use_target_kv and past_key_values is not None:
+            # Extract KV from the tuple: (K, V) with shape [batch, num_kv_heads, seq_len, head_dim]
+            target_kv_full = past_key_values[0]  # (K, V)
+
         # Init Cache based on backend
-        if self.attention_backend in ["sdpa", "fa"]:
+        if _use_target_kv:
+            # Don't use cache when using target KV
+            cache_hidden = None
+            past_key_values = None
+        elif self.attention_backend in ["sdpa", "fa"]:
             cache_hidden = [[], []]
             past_key_values = None
         elif self.attention_backend == "flex_attention":
@@ -418,15 +450,28 @@ class OnlineEagle3Model(Eagle3Model):
             inputs_embeds = self.draft_model.embed_input_ids(input_ids)
             inputs_embeds = inputs_embeds.to(hidden_states.dtype)
 
-            # Step 5.2: backbone
+            # Step 5.2: Prepare target KV for this step
+            # We pass the full target KV, and attention mask will control visibility
+            # At step idx, position i can see target KV [0 : idx+i]
+            target_kv_for_step = None
+            if _use_target_kv and target_kv_full is not None:
+                target_kv_for_step = target_kv_full
+
+            # Step 5.3: Also pass idx to control attention mask
+
+            # Step 5.3: backbone
+            # When use_target_kv=True, we don't update cache_hidden since we use target's KV directly
+            use_cache = not _use_target_kv  # Don't accumulate cache when using target KV
             hidden_states_out = self.draft_model.backbone(
                 input_embeds=inputs_embeds,
                 hidden_states=hidden_states,
-                cache_hidden=cache_hidden,
+                cache_hidden=cache_hidden if not _use_target_kv else None,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=past_key_values,
-                use_cache=True,
+                past_key_values=past_key_values if not _use_target_kv else None,
+                use_cache=use_cache,
+                target_kv=target_kv_for_step,
+                ttt_step_idx=idx,  # Pass TTT step index for attention mask computation
             )
 
             hidden_states = hidden_states_out
@@ -435,19 +480,19 @@ class OnlineEagle3Model(Eagle3Model):
             logits = self.draft_model.compute_logits(hidden_states)
             logits = gather_outputs_and_unpad(logits, gather_dim=1)
 
-            if use_dynamic_training:
-                loss_bce = self._compute_loss_1_topk_soft_ce(logits, target_p, current_position_mask, k=16)
-                loss_rank = self._compute_loss_3_ranking(logits, target_p, current_position_mask)
-                
-                # 3. 总 Loss (用于反向传播)
-                loss = loss_bce + loss_rank
-                
-                with torch.no_grad():
-                    det_bce_losses.append(loss_bce.clone().detach())
-                    det_rank_losses.append(loss_rank.clone().detach())
-            else:
-                # Standard Legacy Training
-                loss = LogSoftmaxLoss.apply(logits, target_p, position_mask)
+            # if use_dynamic_training:
+            #     loss_bce = self._compute_loss_1_topk_soft_ce(logits, target_p, current_position_mask, k=16)
+            #     loss_rank = self._compute_loss_3_ranking(logits, target_p, current_position_mask)
+
+            #     # 3. 总 Loss (用于反向传播)
+            #     loss = loss_bce + loss_rank
+
+            #     with torch.no_grad():
+            #         det_bce_losses.append(loss_bce.clone().detach())
+            #         det_rank_losses.append(loss_rank.clone().detach())
+            # else:
+            #     # Standard Legacy Training
+            loss = LogSoftmaxLoss.apply(logits, target_p, position_mask)
 
             plosses.append(loss)
 
@@ -470,7 +515,15 @@ class OnlineEagle3Model(Eagle3Model):
                 )
 
             if not is_last:
-                global_input_ids = padding(global_input_ids, left=False)
+                # When use_target_kv=True, use predicted token instead of ground truth for next step input
+                if _use_target_kv:
+                    # Use the predicted token from current step as input for next step
+                    with torch.no_grad():
+                        predicted_token = logits.argmax(dim=-1)[:, -1:]  # [B, 1]
+                    global_input_ids = torch.cat([global_input_ids[:, 1:], predicted_token], dim=1)
+                else:
+                    # Legacy behavior: shift left and pad
+                    global_input_ids = padding(global_input_ids, left=False)
                 position_mask = padding(position_mask, left=False)
                 loss_mask = padding(loss_mask, left=False)
 

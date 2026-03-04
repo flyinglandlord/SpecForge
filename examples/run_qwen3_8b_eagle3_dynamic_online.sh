@@ -28,7 +28,7 @@ BUILD_DATASET_NUM_PROC=${BUILD_DATASET_NUM_PROC:-64}
 
 # Dynamic training specific settings
 TTT_LENGTH=7  # Number of draft tokens to predict
-OUTPUT_DIR=$ROOT_DIR/outputs/qwen3-8b-eagle3-dynamic-sharegpt-full-freeze-vocab-top16loss
+OUTPUT_DIR=$ROOT_DIR/outputs/qwen3-8b-eagle3-reuse-kv-dynamic-sharegpt-full-freeze-vocab
 
 torchrun \
     --standalone \
@@ -55,4 +55,5 @@ torchrun \
     --wandb-project DEAGLE-train \
     --wandb-name SoftCE_Top16Loss_FullFreezeVocab_sharegpt_dynamic_ttt7 \
     --wandb-entity junyi-chen-sjtu \
-    --use-main-model-lm-head
+    --use-main-model-lm-head \
+    --use-target-kv

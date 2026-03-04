@@ -229,7 +229,7 @@ def initialize_tree0(input_ids, model, past_key_values, logits_processor):
     #     return draft_tokens, retrieve_indices,tree_mask,tree_position_ids, hidden_states, token
     return draft_tokens, retrieve_indices,tree_mask,tree_position_ids, logits, hidden_state, sample_token
 
-def initialize_tree(input_ids, model, past_key_values, logits_processor, unk_head_softmax=False):
+def initialize_tree(input_ids, model, past_key_values, logits_processor, unk_head_softmax=False, use_target_kv=False):
     outputs, orig, hidden_states = model(
         input_ids, past_key_values=past_key_values, output_orig=True
     )
@@ -249,9 +249,27 @@ def initialize_tree(input_ids, model, past_key_values, logits_processor, unk_hea
         ea_device = model.ea_layer.lm_head.weight.device
         if outputs["hidden_states"][0].device != ea_device:
             outputs["hidden_states"] = [x.to(ea_device) for x in outputs["hidden_states"]]
+        # print(outputs["hidden_states"][0].shape)
         hidden_states=torch.cat(outputs["hidden_states"],dim=-1)
-    draft_tokens, retrieve_indices,tree_mask,tree_position_ids,logits = model.ea_layer.topK_genrate(
-        hidden_states, input_ids, model.base_model.lm_head, logits_processor, unk_head_softmax=unk_head_softmax)
+        # print(hidden_states.shape)
+
+    # Extract target KV from outputs if enabled
+    target_kv = None
+    if use_target_kv and hasattr(outputs, 'past_key_values') and outputs.past_key_values is not None:
+        # Convert HF format past_key_values to target_kv format ((K, V),) for single layer
+        # We use the last layer's KV cache
+        kv_data = outputs.past_key_values[-1]  # data: (K, V) each of shape (B, H, max_length, D), current_length: length of each kv slots
+        current_length = kv_data[0].current_length.item()  # Assuming batch size of 1
+        target_k = kv_data[0].data[:, :, :current_length, :]  # (B, H, S, D)
+        target_v = kv_data[1].data[:, :, :current_length, :]  # (B, H, S, D)
+        target_kv = [(target_k, target_v)]
+
+    if use_target_kv:
+        draft_tokens, retrieve_indices,tree_mask,tree_position_ids,logits = model.ea_layer.topK_genrate(
+            hidden_states[:, -1, :].reshape(1,1,-1), token.to(input_ids.device), model.base_model.lm_head, logits_processor, unk_head_softmax=unk_head_softmax, target_kv=target_kv)
+    else:
+        draft_tokens, retrieve_indices,tree_mask,tree_position_ids,logits = model.ea_layer.topK_genrate(
+            hidden_states, input_ids, model.base_model.lm_head, logits_processor, unk_head_softmax=unk_head_softmax)
     return draft_tokens, retrieve_indices,tree_mask,tree_position_ids, orig, hidden_states, token, logits
 
 
@@ -431,6 +449,7 @@ def update_inference_inputs(
         hidden_state_new,
         sample_p,
         unk_head_softmax=False,
+        use_target_kv=False,
 ):
     prev_input_len = input_ids.shape[1]
     # Map the best candidate indices to the original indices in the sequence
@@ -465,7 +484,38 @@ def update_inference_inputs(
         token = torch.argmax(prob)
         token = token[None, None]
     # hidden_state = torch.cat((hidden_state, accept_hidden_state_new), dim=1)
-    draft_tokens, retrieve_indices,tree_mask,tree_position_ids, logits = model.ea_layer.topK_genrate(accept_hidden_state_new,
+
+    # Extract target KV from past_key_values_data_list if enabled
+    # past_key_values_data_list[0] shape: (2*L, B, H, max_length, D)
+    # LlamaAttention expects past_key_value = (K, V) with shape (B, H, S, D) each
+    target_kv = None
+    if use_target_kv and len(past_key_values_data_list) > 0:
+        kv_data = past_key_values_data_list[-1]  # (2*L, B, H, max_length, D)
+        num_layers = kv_data.shape[0] // 2
+        last_layer_idx = num_layers - 1
+        # Get current length to slice to actual sequence length
+        current_length = current_length_data[last_layer_idx * 2].item()
+        # K is at index 2*last_layer_idx, V is at index 2*last_layer_idx+1
+        # Shape after indexing: (1, B, H, max_length, D)
+        target_k = kv_data[2 * last_layer_idx, :, :, :current_length, :]  # (B, H, S, D)
+        target_v = kv_data[2 * last_layer_idx + 1, :, :, :current_length, :]  # (B, H, S, D)
+
+        # Assert format is correct: (B, H, S, D)
+        assert target_k.dim() == 4, f"target_k should be 4D (B, H, S, D), got {target_k.dim()}D"
+        assert target_v.dim() == 4, f"target_v should be 4D (B, H, S, D), got {target_v.dim()}D"
+        assert target_k.shape[0] == 1, f"Batch size should be 1, got {target_k.shape[0]}"
+        assert target_k.shape[1] == kv_data.shape[2], f"Num heads mismatch"
+
+        target_kv = [(target_k, target_v)]
+
+    if use_target_kv:
+        accept_hidden_state_new = accept_hidden_state_new[:, -1].reshape(1,1,-1)
+        draft_tokens, retrieve_indices,tree_mask,tree_position_ids, logits = model.ea_layer.topK_genrate(accept_hidden_state_new,
+                                              input_ids=token.to(input_ids.device),
+                                              head=model.base_model.lm_head, logits_processor=logits_processor,
+                                              unk_head_softmax=unk_head_softmax, target_kv=target_kv)
+    else:
+        draft_tokens, retrieve_indices,tree_mask,tree_position_ids, logits = model.ea_layer.topK_genrate(accept_hidden_state_new,
                                               input_ids=torch.cat((input_ids, token.to(input_ids.device)), dim=1),
                                               head=model.base_model.lm_head, logits_processor=logits_processor, 
                                               unk_head_softmax=unk_head_softmax)
