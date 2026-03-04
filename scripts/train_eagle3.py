@@ -331,14 +331,7 @@ def build_target_model(
                 draft_model_config.eagle_config["eagle_aux_hidden_state_layer_ids"]
             )
         else:
-            # Default: use only the last layer for new MTP structure
-            # This is different from EAGLE3 which uses [1, num_layers//2-1, num_layers-4]
-            if hasattr(target_model.model.config, "num_hidden_layers"):
-                num_layers = target_model.model.config.num_hidden_layers
-                # Use only the last layer
-                target_model.set_aux_hidden_states_layers([num_layers - 1])
-            else:
-                target_model.set_aux_hidden_states_layers()
+            target_model.set_aux_hidden_states_layers()
 
         if hasattr(target_model, "set_kv_cache_layer_id"):
             target_model.set_kv_cache_layer_id(args.kv_cache_layer_id)
