@@ -95,6 +95,45 @@ def repeat_kv(hidden_states: torch.Tensor, n_rep: int) -> torch.Tensor:
     return hidden_states.reshape(batch, num_key_value_heads * n_rep, slen, head_dim)
 
 
+def _infer_kv_valid_mask(
+    attention_mask: Optional[torch.Tensor],
+    kv_len: int,
+    q_len: int,
+) -> Optional[torch.Tensor]:
+    if attention_mask is None:
+        return None
+    if attention_mask.dim() == 2:
+        if attention_mask.size(1) >= kv_len:
+            return attention_mask[:, :kv_len].to(torch.bool)
+        if attention_mask.size(1) == q_len and kv_len == q_len:
+            return attention_mask.to(torch.bool)
+        return None
+    if attention_mask.dim() == 4 and attention_mask.size(-1) == kv_len:
+        # Infer padding by checking whether any query position allows each KV index.
+        return attention_mask[:, 0].eq(0).any(dim=1)
+    return None
+
+
+def _build_kv_causal_mask(
+    attention_mask: Optional[torch.Tensor],
+    position_ids: torch.Tensor,
+    kv_len: int,
+    dtype: torch.dtype,
+) -> torch.Tensor:
+    device = position_ids.device
+    q_len = position_ids.size(1)
+    kv_positions = torch.arange(kv_len, device=device)
+    causal = kv_positions.view(1, 1, kv_len) <= position_ids.unsqueeze(-1)
+    kv_valid = _infer_kv_valid_mask(attention_mask, kv_len, q_len)
+    if kv_valid is not None:
+        causal = causal & kv_valid.unsqueeze(1)
+    attn_mask = torch.zeros(
+        (position_ids.size(0), 1, q_len, kv_len), device=device, dtype=dtype
+    )
+    attn_mask = attn_mask.masked_fill(~causal, torch.finfo(dtype).min)
+    return attn_mask
+
+
 def rotate_half(x):
     """Rotates half the hidden dims of the input."""
     x1 = x[..., : x.shape[-1] // 2]
@@ -625,13 +664,19 @@ class LlamaAttention(nn.Module):
         past_key_values: Optional[Cache] = None,
         output_attentions: bool = False,
         use_cache: bool = False,
-        target_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,  # (K, V) from target model
-        ttt_step_idx: int = 0,  # TTT step index for computing attention mask
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         bsz, q_len, _ = hidden_states.size()
 
-        query_states = self.q_proj(hidden_states)
-        key_states = self.k_proj(hidden_states)
+        use_past_kv = past_key_values is not None and cache_hidden is None
+        past_key_values_length = 0
+        if use_past_kv:
+            use_past_kv = past_key_values is not None and not isinstance(past_key_values, Cache)
+        if use_past_kv:
+            past_key_values_length = 0
+        elif isinstance(past_key_values, Cache):
+            past_key_values_length = past_key_values.get_seq_length()
+        else:
+            past_key_values_length = 0
         value_states = self.v_proj(hidden_states)
 
         query_states = query_states.view(
@@ -644,16 +689,11 @@ class LlamaAttention(nn.Module):
             bsz, q_len, self.num_key_value_heads, self.head_dim
         ).transpose(1, 2)
 
-        # When target_kv is provided, use it directly as KV cache (target KV reuse mode)
-        if target_kv is not None:
-            # target_kv is tuple (K, V) from target model's last layer
-            # Shape: K, V: [batch, num_kv_heads, kv_len, head_dim]
-            target_k, target_v = target_kv
-            full_kv_len = target_k.shape[2]
-
+        if cache_hidden is None:
             if isinstance(self.rotary_emb, LlamaMutiRotaryEmbedding):
-                # Apply RoPE to query and current key
-                cos, sin = self.rotary_emb(query_states, position_ids + full_kv_len)
+                cos, sin = self.rotary_emb(
+                    query_states, position_ids + past_key_values_length
+                )
                 cos, sin = cos.to(query_states.device), sin.to(query_states.device)
                 query_states, key_states = apply_multimodal_rotary_pos_emb(
                     query_states,
@@ -663,100 +703,57 @@ class LlamaAttention(nn.Module):
                     self.config.rope_scaling["mrope_section"],
                 )
             else:
-                # Apply RoPE - query uses position_ids + full_kv_len offset, keys use same
-                cos, sin = self.rotary_emb(query_states, seq_len=q_len + full_kv_len)
+                seq_len = int(position_ids.max().item()) + 1
+                cos, sin = self.rotary_emb(query_states, seq_len=seq_len)
                 cos, sin = cos.to(query_states.device), sin.to(query_states.device)
                 query_states, key_states = apply_rotary_pos_emb(
-                    query_states, key_states, cos, sin, position_ids + full_kv_len
-                )
-
-            # Repeat KV if num_kv_heads differs from num_heads
-            target_k = repeat_kv(target_k, self.num_key_value_groups)
-            target_v = repeat_kv(target_v, self.num_key_value_groups)
-
-            # Concatenate current KV with target KV: [target_kv | current_kv]
-            key_states = torch.cat([target_k, key_states], dim=2)
-            value_states = torch.cat([target_v, value_states], dim=2)
-
-            # Build attention mask for target KV reuse mode
-            # At TTT step `ttt_step_idx`, position i can see:
-            #   - Target KV [0 : ttt_step_idx + i] (cumulative visibility)
-            #   - Itself in current sequence (diagonal only)
-            #
-            # Example: 4 target KV, 4 current positions, step_idx=1
-            #   Position 0: sees target KV [0:1] + self -> [1,0,0,0, 0,1,0,0]
-            #   Position 1: sees target KV [0:2] + self -> [1,1,0,0, 0,0,1,0]
-            #   Position 2: sees target KV [0:3] + self -> [1,1,1,0, 0,0,0,1]
-            #   Position 3: sees target KV [0:4] + self -> [1,1,1,1, 0,0,0,0]
-            #
-            # Shape: [bsz, 1, q_len, full_kv_len + q_len]
-
-            min_value = torch.finfo(query_states.dtype).min
-
-            # Build mask using vectorized operations
-            # For target KV part: position i sees [0 : ttt_step_idx + i]
-            # Create a matrix where element (i, j) = 1 if j < ttt_step_idx + i
-            kv_positions = torch.arange(full_kv_len, device=query_states.device).view(1, -1)  # [0, 1, 2, ...]
-            q_positions = torch.arange(q_len, device=query_states.device).view(-1, 1)  # [0; 1; 2; ...]
-            # visible_boundaries[i] = ttt_step_idx + i
-            visible_boundaries = ttt_step_idx + q_positions  # [ttt_step_idx, ttt_step_idx+1, ...]
-            # target_mask[i, j] = 0 if j < visible_boundaries[i], else min_value
-            target_mask = torch.where(
-                kv_positions < visible_boundaries,
-                0.0,
-                min_value
-            ).unsqueeze(0).unsqueeze(0).expand(bsz, 1, q_len, full_kv_len)
-
-            # Current sequence part: diagonal only (each position only sees itself)
-            current_mask = torch.full(
-                (bsz, 1, q_len, q_len),
-                min_value,
-                dtype=query_states.dtype,
-                device=query_states.device,
-            )
-            arange = torch.arange(q_len, device=query_states.device)
-            current_mask[:, :, arange, arange] = 0.0
-
-            attention_mask = torch.cat([target_mask, current_mask], dim=-1)
-
-            attn_output = torch.nn.functional.scaled_dot_product_attention(
-                query_states,
-                key_states,
-                value_states,
-                attn_mask=attention_mask,
-                is_causal=False,
-                dropout_p=0.0,
-            )
-
-        elif cache_hidden is None:
-            if isinstance(self.rotary_emb, LlamaMutiRotaryEmbedding):
-                cos, sin = self.rotary_emb(query_states, position_ids)
-                cos, sin = cos.to(query_states.device), sin.to(query_states.device)
-                query_states, key_states = apply_multimodal_rotary_pos_emb(
                     query_states,
                     key_states,
                     cos,
                     sin,
-                    self.config.rope_scaling["mrope_section"],
+                    position_ids + past_key_values_length,
+                )
+
+            if use_past_kv:
+                past_key, past_value = past_key_values
+                if past_key.shape[1] == self.num_key_value_heads:
+                    past_key = repeat_kv(past_key, self.num_key_value_groups)
+                    past_value = repeat_kv(past_value, self.num_key_value_groups)
+                elif past_key.shape[1] != self.num_heads:
+                    raise ValueError(
+                        "past_key_values head dimension does not match model configuration"
+                    )
+                kv_len = past_key.shape[2]
+                max_pos = int(position_ids.max().item())
+                if max_pos >= kv_len:
+                    raise ValueError(
+                        f"position_ids max {max_pos} exceeds kv_cache length {kv_len}"
+                    )
+                attn_mask = _build_kv_causal_mask(
+                    attention_mask=attention_mask,
+                    position_ids=position_ids,
+                    kv_len=kv_len,
+                    dtype=query_states.dtype,
+                )
+                attn_output = torch.nn.functional.scaled_dot_product_attention(
+                    query_states,
+                    past_key,
+                    past_value,
+                    attn_mask=attn_mask,
+                    is_causal=False,
+                    dropout_p=0.0,
                 )
             else:
-                cos, sin = self.rotary_emb(query_states, seq_len=q_len)
-                cos, sin = cos.to(query_states.device), sin.to(query_states.device)
-                query_states, key_states = apply_rotary_pos_emb(
-                    query_states, key_states, cos, sin, position_ids
+                key_states = repeat_kv(key_states, self.num_key_value_groups)
+                value_states = repeat_kv(value_states, self.num_key_value_groups)
+                attn_output = torch.nn.functional.scaled_dot_product_attention(
+                    query_states,
+                    key_states,
+                    value_states,
+                    attn_mask=attention_mask,
+                    is_causal=attention_mask is None,
+                    dropout_p=0.0,
                 )
-
-            key_states = repeat_kv(key_states, self.num_key_value_groups)
-            value_states = repeat_kv(value_states, self.num_key_value_groups)
-
-            attn_output = torch.nn.functional.scaled_dot_product_attention(
-                query_states,
-                key_states,
-                value_states,
-                attn_mask=attention_mask,
-                is_causal=attention_mask is None,
-                dropout_p=0.0,
-            )
 
         else:
             lck = len(cache_hidden[0])
@@ -837,8 +834,6 @@ class LlamaFlexAttention(LlamaAttention):
         - attention_mask: attention mask not expanded, straight from data loader.
         - position_ids: position ids
         - past_key_values: dynamic cache used for storing past key and value states.
-        - target_kv: KV cache from target model for reuse mode
-        - ttt_step_idx: TTT step index for computing attention mask
     """
 
     def forward(
@@ -850,16 +845,14 @@ class LlamaFlexAttention(LlamaAttention):
         past_key_values: Optional[Cache] = None,
         output_attentions: bool = False,
         use_cache: bool = False,
-        target_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,  # (K, V) from target model
-        ttt_step_idx: int = 0,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         bsz, q_len, _ = hidden_states.size()
 
-        # When target_kv is provided, use it directly as KV cache (target KV reuse mode)
-        use_target_kv = target_kv is not None
-        if use_target_kv:
-            target_k, target_v = target_kv
-            past_seen_tokens = target_k.shape[2]
+        use_past_kv = past_key_values is not None and not isinstance(
+            past_key_values, Cache
+        )
+        if use_past_kv:
+            past_seen_tokens = past_key_values[0].shape[2]
         else:
             past_seen_tokens = (
                 past_key_values.get_seq_length() if past_key_values is not None else 0
@@ -879,8 +872,62 @@ class LlamaFlexAttention(LlamaAttention):
             bsz, q_len, self.num_key_value_heads, self.head_dim
         ).transpose(1, 2)
 
-        lck = past_seen_tokens if q_len > 0 else 0
+        if use_past_kv:
+            past_key, past_value = past_key_values
+            if past_key.shape[1] == self.num_key_value_heads:
+                past_key = repeat_kv(past_key, self.num_key_value_groups)
+                past_value = repeat_kv(past_value, self.num_key_value_groups)
+            elif past_key.shape[1] != self.num_heads:
+                raise ValueError(
+                    "past_key_values head dimension does not match model configuration"
+                )
+            kv_len = past_key.shape[2]
+            max_pos = int(position_ids.max().item())
+            if max_pos >= kv_len:
+                raise ValueError(
+                    f"position_ids max {max_pos} exceeds kv_cache length {kv_len}"
+                )
+            if isinstance(self.rotary_emb, LlamaMutiRotaryEmbedding):
+                cos, sin = self.rotary_emb(query_states, position_ids)
+                cos, sin = cos.to(query_states.device), sin.to(query_states.device)
+                query_states, _ = apply_multimodal_rotary_pos_emb(
+                    query_states,
+                    query_states,
+                    cos,
+                    sin,
+                    self.config.rope_scaling["mrope_section"],
+                )
+            else:
+                seq_len = int(position_ids.max().item()) + 1
+                cos, sin = self.rotary_emb(query_states, seq_len=seq_len)
+                cos, sin = cos.to(query_states.device), sin.to(query_states.device)
+                query_states, _ = apply_rotary_pos_emb(
+                    query_states,
+                    query_states,
+                    cos,
+                    sin,
+                    position_ids,
+                )
+            attn_mask = _build_kv_causal_mask(
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                kv_len=kv_len,
+                dtype=query_states.dtype,
+            )
+            attn_output = torch.nn.functional.scaled_dot_product_attention(
+                query_states,
+                past_key,
+                past_value,
+                attn_mask=attn_mask,
+                is_causal=False,
+                dropout_p=0.0,
+            )
+            attn_output = attn_output.transpose(1, 2).contiguous()
+            attn_output = attn_output.reshape(bsz, q_len, self.head_dim * self.num_heads)
+            attn_output = self.o_proj(attn_output)
+            return attn_output
 
+        lck = past_seen_tokens // q_len
         if isinstance(self.rotary_emb, LlamaMutiRotaryEmbedding):
             cos, sin = self.rotary_emb(query_states, position_ids + lck)
             cos, sin = cos.to(query_states.device), sin.to(query_states.device)
@@ -899,26 +946,8 @@ class LlamaFlexAttention(LlamaAttention):
                 query_states, key_states, cos, sin, position_ids + lck
             )
 
-        # When using target KV, concatenate with current KV
-        if use_target_kv:
-            target_k = repeat_kv(target_k, self.num_key_value_groups)
-            target_v = repeat_kv(target_v, self.num_key_value_groups)
-            key_states = torch.cat([target_k, key_states], dim=2)
-            value_states = torch.cat([target_v, value_states], dim=2)
-
-            cache_position: torch.Tensor = torch.arange(
-                0, key_states.shape[2], device=hidden_states.device
-            )
-            cache_kwargs = {"sin": sin, "cos": cos, "cache_position": cache_position}
-
-            # Create temporary cache for flex attention
-            temp_cache = DynamicCache()
-            key_cache, value_cache = temp_cache.update(
-                key_states,
-                value_states,
-                layer_idx=0,
-                cache_kwargs=cache_kwargs,
-            )
+        if use_past_kv:
+            raise ValueError("Unexpected past_key_values tuple in flex attention path")
         else:
             cache_position: torch.Tensor = torch.arange(
                 past_seen_tokens, past_seen_tokens + q_len, device=hidden_states.device
@@ -951,8 +980,6 @@ class LlamaFlexAttention(LlamaAttention):
                 Q_LEN=q_len,
                 KV_LEN=key_cache.shape[-2],
                 lck=lck,
-                ttt_step_idx=ttt_step_idx,
-                use_target_kv=use_target_kv,
             ),
             B=bsz,
             H=1,  # Rely on broadcast
@@ -994,6 +1021,11 @@ class LlamaFlashAttention(LlamaAttention):
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         bsz, q_len, _ = hidden_states.size()
 
+        use_past_kv = past_key_values is not None and cache_hidden is None
+        past_key_values_length = 0
+        if use_past_kv:
+            past_key_values_length = 0
+
         query_states = self.q_proj(hidden_states)
         key_states = self.k_proj(hidden_states)
         value_states = self.v_proj(hidden_states)
@@ -1008,7 +1040,9 @@ class LlamaFlashAttention(LlamaAttention):
 
         lck = 0 if cache_hidden is None else len(cache_hidden[0])
         if isinstance(self.rotary_emb, LlamaMutiRotaryEmbedding):
-            cos, sin = self.rotary_emb(query_states, position_ids + lck)
+            cos, sin = self.rotary_emb(
+                query_states, position_ids + lck + past_key_values_length
+            )
             cos, sin = cos.to(query_states.device), sin.to(query_states.device)
             query_states, key_states = apply_multimodal_rotary_pos_emb(
                 query_states,
@@ -1019,11 +1053,52 @@ class LlamaFlashAttention(LlamaAttention):
                 unsqueeze_dim=2,
             )
         else:
-            cos, sin = self.rotary_emb(query_states, seq_len=q_len + lck)
+            cos, sin = self.rotary_emb(
+                query_states, seq_len=q_len + lck + past_key_values_length
+            )
             cos, sin = cos.to(query_states.device), sin.to(query_states.device)
             query_states, key_states = apply_rotary_pos_emb(
-                query_states, key_states, cos, sin, position_ids + lck, unsqueeze_dim=2
+                query_states,
+                key_states,
+                cos,
+                sin,
+                position_ids + lck + past_key_values_length,
+                unsqueeze_dim=2,
             )
+
+        if use_past_kv:
+            past_key, past_value = past_key_values
+            if past_key.shape[1] == self.num_key_value_heads:
+                past_key = repeat_kv(past_key, self.num_key_value_groups)
+                past_value = repeat_kv(past_value, self.num_key_value_groups)
+            elif past_key.shape[1] != self.num_heads:
+                raise ValueError(
+                    "past_key_values head dimension does not match model configuration"
+                )
+            kv_len = past_key.shape[2]
+            max_pos = int(position_ids.max().item())
+            if max_pos >= kv_len:
+                raise ValueError(
+                    f"position_ids max {max_pos} exceeds kv_cache length {kv_len}"
+                )
+            attn_mask = _build_kv_causal_mask(
+                attention_mask=attention_mask,
+                position_ids=position_ids,
+                kv_len=kv_len,
+                dtype=query_states.dtype,
+            )
+            attn_output = torch.nn.functional.scaled_dot_product_attention(
+                query_states,
+                past_key,
+                past_value,
+                attn_mask=attn_mask,
+                is_causal=False,
+                dropout_p=0.0,
+            )
+            attn_output = attn_output.transpose(1, 2).contiguous()
+            attn_output = attn_output.reshape(bsz, q_len, self.head_dim * self.num_heads)
+            attn_output = self.o_proj(attn_output)
+            return attn_output
 
         if cache_hidden is not None:
             cache_hidden[0] = cache_hidden[0] + [key_states]
@@ -1032,6 +1107,12 @@ class LlamaFlashAttention(LlamaAttention):
             cache_k = cache_hidden[0]
             cache_v = cache_hidden[1]
         else:
+            if use_past_kv:
+                past_key, past_value = past_key_values
+                past_key = past_key.transpose(1, 2)
+                past_value = past_value.transpose(1, 2)
+                key_states = torch.cat([past_key, key_states], dim=1)
+                value_states = torch.cat([past_value, value_states], dim=1)
             cache_k = [key_states]
             cache_v = [value_states]
 
@@ -1397,8 +1478,6 @@ class LlamaDecoderLayer(nn.Module):
         past_key_values: Optional[Cache] = None,
         output_attentions: Optional[bool] = False,
         use_cache: Optional[bool] = False,
-        target_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-        ttt_step_idx: int = 0,
     ) -> Tuple[
         torch.FloatTensor, Optional[Tuple[torch.FloatTensor, torch.FloatTensor]]
     ]:
@@ -1414,8 +1493,6 @@ class LlamaDecoderLayer(nn.Module):
                 If set to `True`, `past_key_values` key value states are returned and can be used to speed up decoding
                 (see `past_key_values`).
             past_key_values (`Cache`, *optional*): cached past key and value projection states
-            target_kv (`tuple`, *optional*): KV cache from target model for reuse mode
-            ttt_step_idx (`int`): TTT step index, used to compute attention mask for target KV reuse
         """
 
         residual = hidden_states
@@ -1433,8 +1510,6 @@ class LlamaDecoderLayer(nn.Module):
             past_key_values=past_key_values,
             output_attentions=output_attentions,
             use_cache=use_cache,
-            target_kv=target_kv,
-            ttt_step_idx=ttt_step_idx,
         )
         hidden_states = residual + hidden_states
 
@@ -1464,14 +1539,17 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         )
         self.midlayer = LlamaDecoderLayer(config, attention_backend=attention_backend)
 
-        if hasattr(config, "target_hidden_size"):
-            self.fc = torch.nn.Linear(
-                config.target_hidden_size * 3, config.hidden_size, bias=False
-            )
+        # fc layer: project hidden states to draft model hidden size
+        # For EAGLE3: input is 3 aux layers concatenated (hidden_size * 3)
+        # For new MTP structure: input is single last layer (hidden_size)
+        if hasattr(config, "eagle_aux_hidden_state_layer_ids"):
+            input_dim = config.hidden_size * len(config.eagle_aux_hidden_state_layer_ids)
+        elif hasattr(config, "target_hidden_size"):
+            input_dim = config.target_hidden_size * 3
         else:
-            self.fc = torch.nn.Linear(
-                config.hidden_size * 3, config.hidden_size, bias=False
-            )
+            input_dim = config.hidden_size * 3
+
+        self.fc = torch.nn.Linear(input_dim, config.hidden_size, bias=False)
 
         self.norm = LlamaRMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.lm_head = nn.Linear(
@@ -1544,8 +1622,13 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         return self.embed_tokens(input_ids)
 
     def project_hidden_states(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        # eagle 3 requires hidden states from 3 layers
-        assert hidden_states.size(-1) == self.config.hidden_size * 3
+        """
+        Project the hidden states from the target model to the draft model hidden size.
+
+        Support both:
+        - EAGLE3: 3 aux layers concatenated (hidden_size * 3)
+        - New MTP structure: 1 last layer (hidden_size)
+        """
         return self.fc(hidden_states)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -1561,8 +1644,6 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         position_ids: torch.Tensor,
         past_key_values: Optional[Cache] = None,
         use_cache: bool = True,
-        target_kv: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
-        ttt_step_idx: int = 0,  # TTT step index for computing attention mask
     ) -> torch.Tensor:
         return self.midlayer(
             input_emb=input_embeds,
@@ -1573,6 +1654,4 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             past_key_values=past_key_values,
             output_attentions=False,
             use_cache=False,
-            target_kv=target_kv,
-            ttt_step_idx=ttt_step_idx,
         )
