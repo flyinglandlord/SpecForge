@@ -25,7 +25,7 @@ from typing import List, Optional, Tuple, Dict, Any
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from transformers.cache_utils import DynamicCache
+from transformers.cache_utils import Cache, DynamicCache
 from yunchang import EXTRACT_FUNC_DICT
 
 from specforge.core.loss import LogSoftmaxLoss
@@ -35,7 +35,7 @@ from specforge.distributed import (
     get_sp_ulysses_group,
 )
 from specforge.modeling.draft import Eagle3DraftModel
-from specforge.utils import padding
+from specforge.utils import padding, print_with_rank
 
 
 class Eagle3Model(nn.Module):
@@ -59,24 +59,17 @@ class OnlineEagle3Model(Eagle3Model):
         draft_model: Eagle3DraftModel,
         length: int = 7,
         attention_backend="sdpa",
-        use_target_kv: bool = False,
-        target_kv_layer: Optional[int] = -1,  # -1 means last layer
     ):
         """
         Args:
             target_model: the target model to extract hidden states.
             draft_model: the draft model to be trained.
             length: TTT length, it means how many turns to unroll during TTT.
-            use_target_kv: If True, draft model reuses KV cache from target model instead of computing its own.
-                          This avoids redundant KV computation and focuses training on next-token prediction.
-            target_kv_layer: The layer index to use for KV cache. -1 means the last layer.
         """
         super().__init__()
         self.draft_model = draft_model
         self.length = length
         self.attention_backend = attention_backend
-        self.use_target_kv = use_target_kv
-        self.target_kv_layer = target_kv_layer
 
         if self.attention_backend == "usp":
             self.extract_func = EXTRACT_FUNC_DICT["basic"]
@@ -312,21 +305,10 @@ class OnlineEagle3Model(Eagle3Model):
         hidden_states: torch.Tensor,
         past_key_values: Optional[Tuple[torch.Tensor, torch.Tensor]] = None,
         position_ids: Optional[torch.Tensor] = None,
-        use_target_kv: Optional[bool] = None,
         **kwargs,
     ) -> Tuple[List[torch.Tensor], List[torch.Tensor], List[torch.Tensor], Dict[str, Any]]:
         """
         Online eagle model trainer with detailed logging.
-
-        Args:
-            input_ids: Input token ids
-            attention_mask: Attention mask
-            target: Target logits from target model
-            loss_mask: Loss mask
-            hidden_states: Hidden states from target model
-            past_key_values: KV cache from target model (used when use_target_kv=True)
-            position_ids: Position ids
-            use_target_kv: Override the instance's use_target_kv setting for this forward pass
 
         Returns:
             plosses: list of total losses per step (for backward)
@@ -334,15 +316,18 @@ class OnlineEagle3Model(Eagle3Model):
             acces: list of accuracies per step
             training_details: Dict containing detailed metrics (bce_loss, rank_loss, pdiff, etc.)
         """
-        # Resolve use_target_kv: argument takes precedence, then instance setting
-        _use_target_kv = use_target_kv if use_target_kv is not None else self.use_target_kv
-
         # Step 1: handle vocab size
+        effective_length = 1
+        if self.length != effective_length:
+            print_with_rank(
+                f"TTT disabled for online training; overriding length {self.length} -> {effective_length}"
+            )
+
         target_p_padded, position_mask = _compute_target_p_padded(
             target=target,
             t2d=self.draft_model.t2d,
             loss_mask=loss_mask,
-            length=self.length,
+            length=effective_length,
         )
         del target
         dynamic_lengths = kwargs.get("dynamic_lengths", None)
@@ -358,8 +343,11 @@ class OnlineEagle3Model(Eagle3Model):
 
         # Step 3: process kv cache, position ids
         if past_key_values is not None:
-            past_key_values_length = past_key_values[0][0].shape[2]
-            seq_length_with_past = seq_length_with_past + past_key_values_length
+            if isinstance(past_key_values, Cache):
+                past_key_values_length = past_key_values.get_seq_length()
+                seq_length_with_past = seq_length_with_past + past_key_values_length
+            else:
+                past_key_values_length = 0
         if position_ids is None:
             device = hidden_states.device
             position_ids = torch.arange(
@@ -399,33 +387,21 @@ class OnlineEagle3Model(Eagle3Model):
         det_pdiffs = []
 
         global_input_ids = input_ids
-
-        # Extract target KV if provided (for target KV reuse mode)
-        # past_key_values from target: ((K_layer, V_layer),) - single layer tuple
-        target_kv_full = None
-        if _use_target_kv and past_key_values is not None:
-            # Extract KV from the tuple: (K, V) with shape [batch, num_kv_heads, seq_len, head_dim]
-            target_kv_full = past_key_values[0]  # (K, V)
-
+        
         # Init Cache based on backend
-        if _use_target_kv:
-            # Don't use cache when using target KV
-            cache_hidden = None
-            past_key_values = None
-        elif self.attention_backend in ["sdpa", "fa"]:
-            cache_hidden = [[], []]
-            past_key_values = None
+        if self.attention_backend in ["sdpa", "fa"]:
+            cache_hidden = None if past_key_values is not None else [[], []]
         elif self.attention_backend == "flex_attention":
             cache_hidden = None
-            past_key_values = DynamicCache()
+            if past_key_values is None:
+                past_key_values = DynamicCache()
         elif self.attention_backend == "usp":
-            cache_hidden = [[], []]
-            past_key_values = None
+            cache_hidden = None if past_key_values is not None else [[], []]
             hidden_states = self.prepare_usp_input(hidden_states)
         else:
             raise ValueError(f"Unknown attention backend: {self.attention_backend}")
 
-        for idx in range(self.length):
+        for idx in range(effective_length):
             target_p = target_p_padded[:, idx : idx + seq_length, :]
 
             if use_dynamic_training:
@@ -444,34 +420,21 @@ class OnlineEagle3Model(Eagle3Model):
             else:
                 input_ids = global_input_ids
 
-            is_last = idx == self.length - 1
+            is_last = idx == effective_length - 1
 
             # Step 5.1: embed
             inputs_embeds = self.draft_model.embed_input_ids(input_ids)
             inputs_embeds = inputs_embeds.to(hidden_states.dtype)
 
-            # Step 5.2: Prepare target KV for this step
-            # We pass the full target KV, and attention mask will control visibility
-            # At step idx, position i can see target KV [0 : idx+i]
-            target_kv_for_step = None
-            if _use_target_kv and target_kv_full is not None:
-                target_kv_for_step = target_kv_full
-
-            # Step 5.3: Also pass idx to control attention mask
-
-            # Step 5.3: backbone
-            # When use_target_kv=True, we don't update cache_hidden since we use target's KV directly
-            use_cache = not _use_target_kv  # Don't accumulate cache when using target KV
+            # Step 5.2: backbone
             hidden_states_out = self.draft_model.backbone(
                 input_embeds=inputs_embeds,
                 hidden_states=hidden_states,
-                cache_hidden=cache_hidden if not _use_target_kv else None,
+                cache_hidden=cache_hidden,
                 attention_mask=attention_mask,
                 position_ids=position_ids,
-                past_key_values=past_key_values if not _use_target_kv else None,
-                use_cache=use_cache,
-                target_kv=target_kv_for_step,
-                ttt_step_idx=idx,  # Pass TTT step index for attention mask computation
+                past_key_values=past_key_values,
+                use_cache=True,
             )
 
             hidden_states = hidden_states_out
@@ -480,19 +443,28 @@ class OnlineEagle3Model(Eagle3Model):
             logits = self.draft_model.compute_logits(hidden_states)
             logits = gather_outputs_and_unpad(logits, gather_dim=1)
 
-            # if use_dynamic_training:
-            #     loss_bce = self._compute_loss_1_topk_soft_ce(logits, target_p, current_position_mask, k=16)
-            #     loss_rank = self._compute_loss_3_ranking(logits, target_p, current_position_mask)
-
-            #     # 3. 总 Loss (用于反向传播)
-            #     loss = loss_bce + loss_rank
-
-            #     with torch.no_grad():
-            #         det_bce_losses.append(loss_bce.clone().detach())
-            #         det_rank_losses.append(loss_rank.clone().detach())
-            # else:
-            #     # Standard Legacy Training
-            loss = LogSoftmaxLoss.apply(logits, target_p, position_mask)
+            if use_dynamic_training:
+                loss_bce = self._compute_loss_1_topk_soft_ce(logits, target_p, current_position_mask, k=16)
+                loss_rank = self._compute_loss_3_ranking(logits, target_p, current_position_mask)
+                
+                # 3. 总 Loss (用于反向传播)
+                loss = loss_bce + loss_rank
+                
+                with torch.no_grad():
+                    det_bce_losses.append(loss_bce.clone().detach())
+                    det_rank_losses.append(loss_rank.clone().detach())
+            else:
+                # Standard Legacy Training
+                try:
+                    loss = LogSoftmaxLoss.apply(logits, target_p, position_mask)
+                except Exception as e:
+                    # Fallback to pytorch implementation if custom kernel fails
+                    def logsoftmax_loss_fallback(logits, target, position_mask):
+                        log_probs = F.log_softmax(logits, dim=-1)
+                        loss_per_token = -torch.sum(target * log_probs, dim=-1)
+                        if position_mask.dim() == 3: position_mask = position_mask.squeeze(-1)
+                        return (loss_per_token * position_mask).sum() / (position_mask.sum() + 1e-8)
+                    loss = logsoftmax_loss_fallback(logits, target_p, position_mask)
 
             plosses.append(loss)
 
@@ -515,15 +487,7 @@ class OnlineEagle3Model(Eagle3Model):
                 )
 
             if not is_last:
-                # When use_target_kv=True, use predicted token instead of ground truth for next step input
-                if _use_target_kv:
-                    # Use the predicted token from current step as input for next step
-                    with torch.no_grad():
-                        predicted_token = logits.argmax(dim=-1)[:, -1:]  # [B, 1]
-                    global_input_ids = torch.cat([global_input_ids[:, 1:], predicted_token], dim=1)
-                else:
-                    # Legacy behavior: shift left and pad
-                    global_input_ids = padding(global_input_ids, left=False)
+                global_input_ids = padding(global_input_ids, left=False)
                 position_mask = padding(position_mask, left=False)
                 loss_mask = padding(loss_mask, left=False)
 
@@ -587,6 +551,10 @@ class QwenVLOnlineEagle3Model(Eagle3Model):
         modified from: https://github.com/SafeAILab/EAGLE/blob/main/eagle/traineagle3/cnets.py#L692
         Extract the hidden states from the target model outputs.
 
+        Support both:
+        - EAGLE3: 3 aux layers concatenated (hidden_size * 3)
+        - New MTP structure: 1 last layer (hidden_size)
+
         Args:
             input_ids: (batch, seq_len)
             attention_mask: (batch, seq_len)
@@ -596,7 +564,8 @@ class QwenVLOnlineEagle3Model(Eagle3Model):
             image_grid_thw: image grid thw, used for VLM models
 
         Returns:
-            hidden_states: (batch, seq_len, 3*hidden_size)
+            hidden_states: (batch, seq_len, 3*hidden_size) for EAGLE3
+                          (batch, seq_len, hidden_size) for new MTP structure
             target: (batch, seq_len, vocab_size)
             loss_mask: (batch, seq_len)
             input_ids: (batch, seq_len)
@@ -622,18 +591,28 @@ class QwenVLOnlineEagle3Model(Eagle3Model):
         offset = 1
         num_layers = num_hidden_states - 1
 
-        # Eagle3 uses 3 aux layers from layer 1, num_layers//2, num_layers-4
-        low_aux_layer = 1 + offset
-        mid_aux_layer = num_layers // 2 - 1 + offset
-        last_aux_layer = num_layers - 4 + offset
+        # Get aux layer indices from target_model if available, otherwise use default
+        if hasattr(self.target_model, 'aux_hidden_states_layers') and self.target_model.aux_hidden_states_layers is not None:
+            aux_layer_indices = self.target_model.aux_hidden_states_layers
+        else:
+            # Default: EAGLE3 uses 3 aux layers from layer 1, num_layers//2, num_layers-4
+            aux_layer_indices = [
+                1 + offset,
+                num_layers // 2 - 1 + offset,
+                num_layers - 4 + offset,
+            ]
 
-        hidden_states0 = outputs.hidden_states[low_aux_layer]
-        hidden_states1 = outputs.hidden_states[mid_aux_layer]
-        hidden_states2 = outputs.hidden_states[last_aux_layer]
+        # Extract hidden states based on aux layer indices
+        hidden_states_list = [outputs.hidden_states[idx] for idx in aux_layer_indices]
 
-        hidden_states = torch.cat(
-            (hidden_states0, hidden_states1, hidden_states2), dim=-1
-        )
+        # For EAGLE3: concatenate 3 aux layers (hidden_size * 3)
+        # For new MTP structure: use single layer (hidden_size)
+        if len(hidden_states_list) == 1:
+            # New MTP structure: single layer
+            hidden_states = hidden_states_list[0]
+        else:
+            # EAGLE3: concatenate multiple aux layers
+            hidden_states = torch.cat(hidden_states_list, dim=-1)
 
         # apply pading
         target = outputs.logits
@@ -707,11 +686,17 @@ class QwenVLOnlineEagle3Model(Eagle3Model):
         )
 
         # Step 1: handle vocab size
+        effective_length = 1
+        if self.length != effective_length:
+            print_with_rank(
+                f"TTT disabled for online training; overriding length {self.length} -> {effective_length}"
+            )
+
         target_p_padded, position_mask = _compute_target_p_padded(
             target=target,
             t2d=self.draft_model.t2d,
             loss_mask=loss_mask,
-            length=self.length,
+            length=effective_length,
         )
         del target
 
@@ -725,8 +710,11 @@ class QwenVLOnlineEagle3Model(Eagle3Model):
 
         # Step 3: process kv cache, position ids and position ids
         if past_key_values is not None:
-            past_key_values_length = past_key_values[0][0].shape[2]
-            seq_length_with_past = seq_length_with_past + past_key_values_length
+            if isinstance(past_key_values, Cache):
+                past_key_values_length = past_key_values.get_seq_length()
+                seq_length_with_past = seq_length_with_past + past_key_values_length
+            else:
+                past_key_values_length = 0
 
         if position_ids is None:
             attention_mask_tensor = (
@@ -775,17 +763,17 @@ class QwenVLOnlineEagle3Model(Eagle3Model):
         vlosses = []
         acces = []
         if self.attention_backend in ["sdpa", "fa"]:
-            cache_hidden = [[], []]
-            past_key_values = None
+            cache_hidden = None if past_key_values is not None else [[], []]
         elif self.attention_backend == "flex_attention":
             cache_hidden = None
-            past_key_values = DynamicCache()
+            if past_key_values is None:
+                past_key_values = DynamicCache()
         else:
             raise ValueError(f"Unknown attention backend: {self.attention_backend}")
 
-        for idx in range(self.length):
+        for idx in range(effective_length):
             target_p = target_p_padded[:, idx : idx + seq_length, :].contiguous()
-            is_last = idx == self.length - 1
+            is_last = idx == effective_length - 1
 
             # Step 5.1: embed the input ids
             # inputs_embeds = self._get_input_embeds(input_ids, pixel_values, image_grid_thw)
