@@ -103,7 +103,7 @@ baseline_model_device = "cuda:5"
 depth = 7
 base_model_path = "/data/chenjunyi/models/qwen3-8b"
 baseline_EAGLE_model_path = "/data/chenjunyi/models/qwen3-8b-eagle3"
-EAGLE_model_path = "/data/chenjunyi/project/SpecForge/outputs/qwen3-8b-new-eagle3-sharegpt/epoch_9_step_150840"
+EAGLE_model_path = "/data/chenjunyi/project/SpecForge/outputs/qwen3-8b-kv-reuse-eagle3-sharegpt/epoch_4_step_65000"
 model = EaModel.from_pretrained(
     base_model_path=base_model_path,
     ea_model_path=EAGLE_model_path,
@@ -116,17 +116,17 @@ model = EaModel.from_pretrained(
     use_eagle3=True,
 )
 
-baseline_model = EaModel.from_pretrained(
-    base_model_path=base_model_path,
-    ea_model_path=baseline_EAGLE_model_path,
-    torch_dtype=torch.float16,
-    low_cpu_mem_usage=True,
-    device_map=baseline_model_device,
-    total_token=depth+1,
-    depth=depth,
-    top_k=1,
-    use_eagle3=True,
-)
+# baseline_model = EaModel.from_pretrained(
+#     base_model_path=base_model_path,
+#     ea_model_path=baseline_EAGLE_model_path,
+#     torch_dtype=torch.float16,
+#     low_cpu_mem_usage=True,
+#     device_map=baseline_model_device,
+#     total_token=depth+1,
+#     depth=depth,
+#     top_k=1,
+#     use_eagle3=True,
+# )
 tokenizer = AutoTokenizer.from_pretrained(base_model_path, use_fast=False)
 model.eval()
 
@@ -160,35 +160,35 @@ output_ids, stats = model.eagenerate_with_early_exit_hook(
 
 print(tokenizer.decode(output_ids[0], skip_special_tokens=True))
 
-baseline_output_ids, stats_baseline = baseline_model.eagenerate_with_early_exit_hook(
-    input_ids=input_ids.to(baseline_model_device),
-    log=True,
-    max_new_tokens=max_new_tokens,
-    top_k=1,
-    early_exit_hook=baseline_sampling_early_exit_hook,  # No early exit
-)
+# baseline_output_ids, stats_baseline = baseline_model.eagenerate_with_early_exit_hook(
+#     input_ids=input_ids.to(baseline_model_device),
+#     log=True,
+#     max_new_tokens=max_new_tokens,
+#     top_k=1,
+#     early_exit_hook=baseline_sampling_early_exit_hook,  # No early exit
+# )
 
-print(tokenizer.decode(baseline_output_ids[0], skip_special_tokens=True))
+# print(tokenizer.decode(baseline_output_ids[0], skip_special_tokens=True))
 
-# Compare the average accepted lengths
-avg_accepted_length = np.mean(stats['true_accept_lengths'])
-avg_accepted_length_baseline = np.mean(stats_baseline['true_accept_lengths'])
-print(f"Average accepted length (dynamic EAGLE): {avg_accepted_length}")
-print(f"Average accepted length (baseline EAGLE): {avg_accepted_length_baseline}")
-print("==========================")
+# # Compare the average accepted lengths
+# avg_accepted_length = np.mean(stats['true_accept_lengths'])
+# avg_accepted_length_baseline = np.mean(stats_baseline['true_accept_lengths'])
+# print(f"Average accepted length (dynamic EAGLE): {avg_accepted_length}")
+# print(f"Average accepted length (baseline EAGLE): {avg_accepted_length_baseline}")
+# print("==========================")
 
-# Compare the average extra verify tokens
-extra_verify_tokens = np.array(stats['predicted_accept_lengths']) - np.array(stats['true_accept_lengths'])
-extra_verify_tokens_baseline = np.array(stats_baseline['predicted_accept_lengths']) - np.array(stats_baseline['true_accept_lengths'])
-avg_extra_verify_tokens = np.mean(extra_verify_tokens)
-avg_extra_verify_tokens_baseline = np.mean(extra_verify_tokens_baseline)
-print(f"Average extra verify tokens (dynamic EAGLE): {avg_extra_verify_tokens}")
-print(f"Average extra verify tokens (baseline EAGLE): {avg_extra_verify_tokens_baseline}")
-print("==========================")
+# # Compare the average extra verify tokens
+# extra_verify_tokens = np.array(stats['predicted_accept_lengths']) - np.array(stats['true_accept_lengths'])
+# extra_verify_tokens_baseline = np.array(stats_baseline['predicted_accept_lengths']) - np.array(stats_baseline['true_accept_lengths'])
+# avg_extra_verify_tokens = np.mean(extra_verify_tokens)
+# avg_extra_verify_tokens_baseline = np.mean(extra_verify_tokens_baseline)
+# print(f"Average extra verify tokens (dynamic EAGLE): {avg_extra_verify_tokens}")
+# print(f"Average extra verify tokens (baseline EAGLE): {avg_extra_verify_tokens_baseline}")
+# print("==========================")
 
-# Compare the save numbers of verified tokens
-saved_verified_tokens = np.sum(np.array(stats['predicted_accept_lengths'])) - np.sum(np.array(stats_baseline['predicted_accept_lengths']))
-avg_saved_verified_tokens = saved_verified_tokens / stats['total_tokens']
-print(f"Average saved verified tokens (dynamic EAGLE vs baseline EAGLE): {avg_saved_verified_tokens}")
-print("==========================")
+# # Compare the save numbers of verified tokens
+# saved_verified_tokens = np.sum(np.array(stats['predicted_accept_lengths'])) - np.sum(np.array(stats_baseline['predicted_accept_lengths']))
+# avg_saved_verified_tokens = saved_verified_tokens / stats['total_tokens']
+# print(f"Average saved verified tokens (dynamic EAGLE vs baseline EAGLE): {avg_saved_verified_tokens}")
+# print("==========================")
 

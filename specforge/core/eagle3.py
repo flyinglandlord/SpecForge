@@ -317,11 +317,11 @@ class OnlineEagle3Model(Eagle3Model):
             training_details: Dict containing detailed metrics (bce_loss, rank_loss, pdiff, etc.)
         """
         # Step 1: handle vocab size
-        effective_length = 1
-        if self.length != effective_length:
-            print_with_rank(
-                f"TTT disabled for online training; overriding length {self.length} -> {effective_length}"
-            )
+        effective_length = self.length
+        # if self.length != effective_length:
+        #     print_with_rank(
+        #         f"TTT disabled for online training; overriding length {self.length} -> {effective_length}"
+        #     )
 
         target_p_padded, position_mask = _compute_target_p_padded(
             target=target,
@@ -435,6 +435,7 @@ class OnlineEagle3Model(Eagle3Model):
                 position_ids=position_ids,
                 past_key_values=past_key_values,
                 use_cache=True,
+                ttt_step=idx,
             )
 
             hidden_states = hidden_states_out

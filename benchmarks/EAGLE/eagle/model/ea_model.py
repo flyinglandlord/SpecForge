@@ -489,6 +489,10 @@ class EaModel(nn.Module):
             self.base_model.model.tree_mask = tree_mask
 
             draft_tokens = draft_tokens.to(input_ids.device)
+            # print the draft_tokens[0]
+            for i in range(len(draft_tokens[0])):
+                print(self.tokenizer.decode(draft_tokens[0, i].cpu().tolist()), end=" | ")
+            print('============')
             # Target model forward, get logits
             logits, hidden_state_new, outputs = tree_decoding(
                 self,

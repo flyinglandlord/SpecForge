@@ -454,11 +454,11 @@ def build_dataloaders(
         args.train_data_path is not None and args.train_hidden_states_path is None
     )
 
-    if args.ttt_length != 1:
-        print_with_rank(
-            f"TTT is disabled; overriding ttt_length {args.ttt_length} -> 1"
-        )
-        args.ttt_length = 1
+    # if args.ttt_length != 1:
+    #     print_with_rank(
+    #         f"TTT is disabled; overriding ttt_length {args.ttt_length} -> 1"
+    #     )
+    #     args.ttt_length = 1
     with rank_0_priority():
         train_eagle3_dataset = build_eagle3_dataset(
             dataset=train_dataset,
@@ -618,8 +618,24 @@ def run_forward_dynamic_length(
     target = get_dp_data_shard_from_tp(eagle3_data.target)
     hidden_states = get_dp_data_shard_from_tp(eagle3_data.hidden_states)
     if eagle3_data.kv_cache is not None:
-        cache_key = get_dp_data_shard_from_tp(eagle3_data.kv_cache[0])
-        cache_value = get_dp_data_shard_from_tp(eagle3_data.kv_cache[1])
+        # Get num_kv_heads from target model config
+        if hasattr(target_model, "model") and hasattr(target_model.model, "config"):
+            config = target_model.model.config
+        elif hasattr(target_model, "config"):
+            config = target_model.config
+        else:
+            raise ValueError("Could not find model config to get num_kv_heads")
+
+        num_kv_heads = getattr(config, "num_key_value_heads", None)
+        if num_kv_heads is None:
+            # Fallback for models with different attribute names
+            num_kv_heads = getattr(config, "num_kv_heads", None)
+        if num_kv_heads is None:
+            raise ValueError("Could not find num_key_value_heads in model config")
+
+        cache_key, cache_value = get_kv_cache_from_tp(
+            eagle3_data.kv_cache, num_kv_heads=num_kv_heads
+        )
         past_key_values = (cache_key, cache_value)
     else:
         past_key_values = None
@@ -742,15 +758,29 @@ def run_forward(
                 attention_mask=attention_mask,
                 loss_mask=loss_mask,
             )
-
             input_ids = get_dp_data_shard_from_tp(eagle3_data.input_ids)
             attention_mask = get_dp_data_shard_from_tp(eagle3_data.attention_mask)
             loss_mask = get_dp_data_shard_from_tp(eagle3_data.loss_mask)
             target = get_dp_data_shard_from_tp(eagle3_data.target)
             hidden_states = get_dp_data_shard_from_tp(eagle3_data.hidden_states)
             if eagle3_data.kv_cache is not None:
-                cache_key = get_dp_data_shard_from_tp(eagle3_data.kv_cache[0])
-                cache_value = get_dp_data_shard_from_tp(eagle3_data.kv_cache[1])
+                # Get num_kv_heads from target model config
+                # if hasattr(target_model, "model") and hasattr(target_model.model, "config"):
+                #     config = target_model.model.config
+                # elif hasattr(target_model, "config"):
+                #     config = target_model.config
+                # else:
+                #     raise ValueError("Could not find model config to get num_kv_heads")
+
+                # num_kv_heads = getattr(config, "num_key_value_heads", None)
+                # if num_kv_heads is None:
+                #     # Fallback for models with different attribute names
+                #     num_kv_heads = getattr(config, "num_kv_heads", None)
+                # if num_kv_heads is None:
+                #     raise ValueError("Could not find num_key_value_heads in model config")
+                cache_key, cache_value = get_kv_cache_from_tp(eagle3_data.kv_cache)
+                cache_key = get_dp_data_shard_from_tp(cache_key, sp_dim=2)
+                cache_value = get_dp_data_shard_from_tp(cache_value, sp_dim=2)
                 past_key_values = (cache_key, cache_value)
             else:
                 past_key_values = None
@@ -868,6 +898,7 @@ def record_metrcs(
 def get_dp_data_shard_from_tp(tensor: torch.Tensor, sp_dim: int = 1) -> torch.Tensor:
     """
     Process: TP split -> Pad to Max Len -> SP gather.
+    Used for tensors that are split along batch dimension in TP (e.g., hidden_states, logits).
     """
     # 1. TP: Slice the tensor along the batch dimension
     tp_group = get_tp_group()
@@ -915,6 +946,56 @@ def get_dp_data_shard_from_tp(tensor: torch.Tensor, sp_dim: int = 1) -> torch.Te
         return torch.cat(gathered_shards, dim=sp_dim)
 
     return local_tp_shard
+
+
+def get_kv_cache_from_tp(
+    kv_cache: Tuple[torch.Tensor, torch.Tensor],
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Reconstruct full KV cache from TP sharded format.
+
+    In TP, each rank holds partial KV heads:
+      - local shape: [batch, num_kv_heads/tp_size, seq, head_dim]
+
+    This function:
+    1. All-gathers KV heads across TP ranks to reconstruct full KV cache
+    2. Chunks the full KV cache by sp_size and takes the corresponding chunk
+    3. Gathers along sequence dimension for SP
+
+    Args:
+        kv_cache: Tuple of (key_cache, value_cache), each with shape
+                  [batch, num_kv_heads/tp_size, seq, head_dim]
+        num_kv_heads: Total number of KV heads in the model
+        sp_dim: Dimension for sequence parallel gathering (default: 2)
+
+    Returns:
+        Tuple of (key_cache, value_cache) with shape [sp_batch, num_kv_heads, seq, head_dim]
+    """
+    tp_group = get_tp_group()
+    tp_size = dist.get_world_size(tp_group)
+    tp_rank = dist.get_rank(tp_group)
+
+    key_cache, value_cache = kv_cache
+
+    # Step 1: All-gather KV heads across TP ranks
+    # Each rank has [batch, num_kv_heads/tp_size, seq, head_dim]
+    # After gather, we get [batch, num_kv_heads, seq, head_dim]
+    kv_head_dim = 1  # KV heads dimension is at index 1
+
+    # Prepare containers for gathered KV heads
+    gathered_keys = [torch.empty_like(key_cache) for _ in range(tp_size)]
+    gathered_values = [torch.empty_like(value_cache) for _ in range(tp_size)]
+
+    # All-gather KV heads from all TP ranks
+    dist.all_gather(gathered_keys, key_cache.contiguous(), group=tp_group)
+    dist.all_gather(gathered_values, value_cache.contiguous(), group=tp_group)
+
+    # Concatenate along KV head dimension to reconstruct full KV cache
+    full_key_cache = torch.cat(gathered_keys, dim=kv_head_dim)
+    full_value_cache = torch.cat(gathered_values, dim=kv_head_dim)
+    # Now shape is [batch, num_kv_heads, seq, head_dim]
+
+    return (full_key_cache, full_value_cache)
 
 
 def setup_idk_token(args, draft_model, draft_model_config):
@@ -1027,11 +1108,11 @@ def main():
         args.train_data_path is not None and args.train_hidden_states_path is None
     )
 
-    if args.ttt_length != 1:
-        print_with_rank(
-            f"TTT is disabled; overriding ttt_length {args.ttt_length} -> 1"
-        )
-        args.ttt_length = 1
+    # if args.ttt_length != 1:
+    #     print_with_rank(
+    #         f"TTT is disabled; overriding ttt_length {args.ttt_length} -> 1"
+    #     )
+    #     args.ttt_length = 1
 
     sanity_check(args)
     print_args_with_dots(args)

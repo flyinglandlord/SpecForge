@@ -27,8 +27,8 @@ TP_SIZE=${2:-1}
 BUILD_DATASET_NUM_PROC=${BUILD_DATASET_NUM_PROC:-64}
 
 # Dynamic training specific settings
-TTT_LENGTH=1  # Number of draft tokens to predict
-OUTPUT_DIR=$ROOT_DIR/outputs/qwen3-8b-kv-reuse-eagle3-sharegpt
+TTT_LENGTH=8  # Number of draft tokens to predict
+OUTPUT_DIR=$ROOT_DIR/outputs/qwen3-8b-kv-reuse-ttt8-eagle3-sharegpt
 
 torchrun \
     --standalone \
@@ -52,6 +52,7 @@ torchrun \
     --ttt-length $TTT_LENGTH \
     --report-to wandb \
     --wandb-project DEAGLE-train \
-    --wandb-name NewEagle3Structure-ShareGPT-FullVocab \
+    --wandb-name NewEagle3Structure-KVReuse-TTTLength8-ShareGPT-FullVocab \
     --wandb-entity junyi-chen-sjtu \
-    --use-main-model-lm-head
+    --use-main-model-lm-head \
+    --kv-cache-layer-id -1

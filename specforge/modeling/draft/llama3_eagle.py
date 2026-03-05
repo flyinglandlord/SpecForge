@@ -100,17 +100,41 @@ def _infer_kv_valid_mask(
     kv_len: int,
     q_len: int,
 ) -> Optional[torch.Tensor]:
+    """
+    Infer KV cache valid mask from attention_mask.
+
+    This function extracts which positions in the KV cache are valid (not padding)
+    from the input attention_mask.
+
+    Args:
+        attention_mask: Can be:
+            - None: no mask
+            - 2D (batch, seq_len): binary mask where 1=valid, 0=padding
+            - 4D (batch, 1, q_len, kv_len+q_len): already built mask (skip infer)
+        kv_len: length of KV cache
+        q_len: length of query sequence
+
+    Returns:
+        A boolean tensor of shape (batch, kv_len) indicating valid KV positions,
+        or None if no mask can be inferred.
+    """
     if attention_mask is None:
         return None
+
+    # 2D mask: (batch, seq_len) - binary mask where 1=valid, 0=padding
     if attention_mask.dim() == 2:
         if attention_mask.size(1) >= kv_len:
+            # Take the first kv_len positions as KV valid mask
             return attention_mask[:, :kv_len].to(torch.bool)
         if attention_mask.size(1) == q_len and kv_len == q_len:
             return attention_mask.to(torch.bool)
         return None
-    if attention_mask.dim() == 4 and attention_mask.size(-1) == kv_len:
-        # Infer padding by checking whether any query position allows each KV index.
-        return attention_mask[:, 0].eq(0).any(dim=1)
+
+    # 4D mask: already built, don't need to infer
+    # The caller should have already handled padding when building the mask
+    if attention_mask.dim() == 4:
+        return None
+
     return None
 
 
@@ -118,20 +142,79 @@ def _build_kv_causal_mask(
     attention_mask: Optional[torch.Tensor],
     position_ids: torch.Tensor,
     kv_len: int,
+    q_len: int,
     dtype: torch.dtype,
+    current_step: int = 0,
 ) -> torch.Tensor:
+    """
+    Build 4D attention mask for KV cache + hidden states attention.
+
+    The mask has shape [batch, 1, q_len, kv_len + q_len], where:
+    - kv_len: length of past KV cache
+    - q_len: length of current hidden states
+
+    Mask structure:
+    - [:, :, :, :kv_len]: causal mask to KV cache (query i sees KV 0..i+step)
+    - [:, :, :, kv_len:]: identity mask (each query only sees itself)
+
+    Args:
+        attention_mask: (batch, seq_len) or (batch, 1, q_len, kv_len)
+        position_ids: (batch, q_len) - the position ids for query tokens
+        kv_len: length of KV cache
+        q_len: length of query sequence
+        dtype: data type for the mask
+        current_step: TTT training step (0-indexed).
+                      - step=0: query at pos i sees KV at positions 0..i
+                      - step=1: query at pos i sees KV at positions 0..(i+1)
+                      - step=k: query at pos i sees KV at positions 0..(i+k)
+
+    Returns:
+        attn_mask: (batch, 1, q_len, kv_len + q_len) attention mask
+
+    Example (q_len=4, kv_len=4, step=0):
+        KV part (4x4)     | Q part (4x4)
+        [1,0,0,0 | 0,0,0,0]  - query 0 sees KV 0, itself
+        [1,1,0,0 | 0,1,0,0]  - query 1 sees KV 0,1, itself
+        [1,1,1,0 | 0,0,1,0]  - query 2 sees KV 0,1,2, itself
+        [1,1,1,1 | 0,0,0,1]  - query 3 sees KV 0,1,2,3, itself
+
+    Example (q_len=4, kv_len=4, step=1):
+        KV part (4x4)     | Q part (4x4)
+        [1,1,0,0 | 0,0,0,0]  - query 0 sees KV 0,1, itself
+        [1,1,1,0 | 0,1,0,0]  - query 1 sees KV 0,1,2, itself
+        [1,1,1,1 | 0,0,1,0]  - query 2 sees KV 0,1,2,3, itself
+        [1,1,1,1 | 0,0,0,1]  - query 3 sees KV 0,1,2,3, itself
+    """
     device = position_ids.device
-    q_len = position_ids.size(1)
+    batch_size = position_ids.size(0)
+
+    # Build KV cache part: causal mask
+    # kv_positions: [0, 1, 2, ..., kv_len-1]
     kv_positions = torch.arange(kv_len, device=device)
-    causal = kv_positions.view(1, 1, kv_len) <= position_ids.unsqueeze(-1)
+
+    # For query at position i with step k, allow seeing KV positions 0 to min(kv_len-1, i+k)
+    max_attendable = position_ids.unsqueeze(-1) + current_step  # [batch, q_len, 1]
+    kv_causal = kv_positions.view(1, 1, kv_len) <= max_attendable.unsqueeze(1)  # [batch, 1, q_len, kv_len]
+
+    # Apply attention mask validity check
     kv_valid = _infer_kv_valid_mask(attention_mask, kv_len, q_len)
     if kv_valid is not None:
-        causal = causal & kv_valid.unsqueeze(1)
-    attn_mask = torch.zeros(
-        (position_ids.size(0), 1, q_len, kv_len), device=device, dtype=dtype
+        kv_causal = kv_causal & kv_valid.view(-1, 1, 1, kv_len)
+
+    # Build Q part: identity mask (each query only sees itself)
+    q_positions = torch.arange(q_len, device=device)
+    identity = q_positions.view(1, 1, 1, q_len) == q_positions.view(1, 1, q_len, 1)  # [1, 1, q_len, q_len]
+    q_mask = identity.expand(batch_size, 1, q_len, q_len)
+
+    # Concatenate KV part and Q part: [batch, 1, q_len, kv_len + q_len]
+    attn_mask = torch.cat([kv_causal, q_mask], dim=-1)
+
+    # Create final mask: 0 for allowed positions, -inf for masked positions
+    result = torch.zeros(
+        (batch_size, 1, q_len, kv_len + q_len), device=device, dtype=dtype
     )
-    attn_mask = attn_mask.masked_fill(~causal, torch.finfo(dtype).min)
-    return attn_mask
+    result = result.masked_fill(~attn_mask, torch.finfo(dtype).min)
+    return result
 
 
 def rotate_half(x):
@@ -664,6 +747,7 @@ class LlamaAttention(nn.Module):
         past_key_values: Optional[Cache] = None,
         output_attentions: bool = False,
         use_cache: bool = False,
+        ttt_step: int = 0,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         bsz, q_len, _ = hidden_states.size()
 
@@ -733,7 +817,9 @@ class LlamaAttention(nn.Module):
                     attention_mask=attention_mask,
                     position_ids=position_ids,
                     kv_len=kv_len,
+                    q_len=q_len,
                     dtype=query_states.dtype,
+                    current_step=ttt_step,
                 )
                 attn_output = torch.nn.functional.scaled_dot_product_attention(
                     query_states,
@@ -845,8 +931,10 @@ class LlamaFlexAttention(LlamaAttention):
         past_key_values: Optional[Cache] = None,
         output_attentions: bool = False,
         use_cache: bool = False,
+        ttt_step: int = 0,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         bsz, q_len, _ = hidden_states.size()
+        # print("hidden_states shape:", hidden_states.shape)
 
         use_past_kv = past_key_values is not None and not isinstance(
             past_key_values, Cache
@@ -873,7 +961,10 @@ class LlamaFlexAttention(LlamaAttention):
         ).transpose(1, 2)
 
         if use_past_kv:
+            key_states = repeat_kv(key_states, self.num_key_value_groups)
+            value_states = repeat_kv(value_states, self.num_key_value_groups)
             past_key, past_value = past_key_values
+            # print(past_key.shape)
             if past_key.shape[1] == self.num_key_value_heads:
                 past_key = repeat_kv(past_key, self.num_key_value_groups)
                 past_value = repeat_kv(past_value, self.num_key_value_groups)
@@ -912,12 +1003,19 @@ class LlamaFlexAttention(LlamaAttention):
                 attention_mask=attention_mask,
                 position_ids=position_ids,
                 kv_len=kv_len,
+                q_len=q_len,
                 dtype=query_states.dtype,
+                current_step=ttt_step,
             )
+            
+            key_states = torch.cat((past_key, key_states), dim=2)
+            value_states = torch.cat((past_value, value_states), dim=2)
+            # print(attn_mask)
+            # print(position_ids)
             attn_output = torch.nn.functional.scaled_dot_product_attention(
                 query_states,
-                past_key,
-                past_value,
+                key_states,
+                value_states,
                 attn_mask=attn_mask,
                 is_causal=False,
                 dropout_p=0.0,
@@ -1018,6 +1116,7 @@ class LlamaFlashAttention(LlamaAttention):
         past_key_values: Optional[Cache] = None,
         output_attentions: bool = False,
         use_cache: bool = False,
+        ttt_step: int = 0,
     ) -> Tuple[torch.Tensor, Optional[torch.Tensor], Optional[Tuple[torch.Tensor]]]:
         bsz, q_len, _ = hidden_states.size()
 
@@ -1085,7 +1184,9 @@ class LlamaFlashAttention(LlamaAttention):
                 attention_mask=attention_mask,
                 position_ids=position_ids,
                 kv_len=kv_len,
+                q_len=q_len,
                 dtype=query_states.dtype,
+                current_step=ttt_step,
             )
             attn_output = torch.nn.functional.scaled_dot_product_attention(
                 query_states,
@@ -1478,6 +1579,7 @@ class LlamaDecoderLayer(nn.Module):
         past_key_values: Optional[Cache] = None,
         output_attentions: Optional[bool] = False,
         use_cache: Optional[bool] = False,
+        ttt_step: int = 0,
     ) -> Tuple[
         torch.FloatTensor, Optional[Tuple[torch.FloatTensor, torch.FloatTensor]]
     ]:
@@ -1493,6 +1595,7 @@ class LlamaDecoderLayer(nn.Module):
                 If set to `True`, `past_key_values` key value states are returned and can be used to speed up decoding
                 (see `past_key_values`).
             past_key_values (`Cache`, *optional*): cached past key and value projection states
+            ttt_step (`int`, *optional*): TTT training step index, used for KV cache attention mask
         """
 
         residual = hidden_states
@@ -1510,6 +1613,7 @@ class LlamaDecoderLayer(nn.Module):
             past_key_values=past_key_values,
             output_attentions=output_attentions,
             use_cache=use_cache,
+            ttt_step=ttt_step,
         )
         hidden_states = residual + hidden_states
 
@@ -1567,7 +1671,7 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         hidden_states: torch.Tensor,
         inputs_embeds: torch.Tensor,
         attention_mask: Optional[torch.Tensor] = None,
-        ttt_length: int = 1,
+        ttt_length: int = 0,
     ):
         """
         Arguments:
@@ -1644,6 +1748,7 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
         position_ids: torch.Tensor,
         past_key_values: Optional[Cache] = None,
         use_cache: bool = True,
+        ttt_step: int = 0,
     ) -> torch.Tensor:
         return self.midlayer(
             input_emb=input_embeds,
@@ -1654,4 +1759,5 @@ class LlamaForCausalLMEagle3(Eagle3DraftModel):
             past_key_values=past_key_values,
             output_attentions=False,
             use_cache=False,
+            ttt_step=ttt_step,
         )

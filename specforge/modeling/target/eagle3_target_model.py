@@ -112,6 +112,8 @@ class HFEagle3TargetModel(Eagle3TargetModel):
     def __init__(self, model: nn.Module):
         super().__init__()
         self.model = model
+        self._kv_cache_capture = {}
+        self._kv_cache_handle = None
 
     @classmethod
     def from_pretrained(
@@ -165,6 +167,21 @@ class HFEagle3TargetModel(Eagle3TargetModel):
                 "Could not locate transformer layers in the model architecture to register hooks."
             )
 
+    def _get_kv_cache_hook(self, layer_idx):
+        """
+        Create a hook to capture KV cache from a specific layer.
+        The hook captures the output tuple and extracts key/value states.
+        """
+        def hook(module, input, output):
+            # Output is typically (hidden_states, present_key_value)
+            # present_key_value is (key_states, value_states) for most models
+            if isinstance(output, tuple) and len(output) >= 2:
+                present_key_value = output[1]
+                if present_key_value is not None:
+                    # Store the KV cache for this layer
+                    self._kv_cache_capture[layer_idx] = present_key_value
+        return hook
+
     @torch.no_grad()
     def generate_eagle3_data(
         self,
@@ -184,6 +201,9 @@ class HFEagle3TargetModel(Eagle3TargetModel):
         captured_states = {}
         handles = []
 
+        # Reset KV cache capture
+        self._kv_cache_capture = {}
+
         def get_hook(layer_idx):
             def hook(module, input, output):
                 # HF outputs for layers are usually tuples (hidden_states, present_key_value, ...)
@@ -201,7 +221,7 @@ class HFEagle3TargetModel(Eagle3TargetModel):
 
         target_indices = self.aux_hidden_states_layers
 
-        # Register hooks
+        # Register hooks for aux hidden states
         for idx in target_indices:
             # Ensure index is within bounds
             if 0 <= idx < len(layers):
@@ -211,21 +231,38 @@ class HFEagle3TargetModel(Eagle3TargetModel):
                     f"Layer index {idx} out of bounds for model with {len(layers)} layers."
                 )
 
+        # Register hook for KV cache if needed
+        kv_cache_handle = None
+        if self.kv_cache_layer_id is not None:
+            # Handle negative indices (e.g., -1 means last layer)
+            actual_layer_id = self.kv_cache_layer_id
+            if actual_layer_id < 0:
+                actual_layer_id += len(layers)
+            if actual_layer_id < 0 or actual_layer_id >= len(layers):
+                raise ValueError(
+                    f"kv_cache_layer_id {self.kv_cache_layer_id} (actual: {actual_layer_id}) out of bounds for model with {len(layers)} layers."
+                )
+            kv_cache_handle = layers[actual_layer_id].register_forward_hook(
+                self._get_kv_cache_hook(actual_layer_id)
+            )
+
         try:
-            use_cache = self.kv_cache_layer_id is not None
+            # Always enable use_cache to get KV cache in output
             outputs = self.model(
                 input_ids=input_ids,
                 attention_mask=attention_mask,
                 output_hidden_states=False,
                 output_attentions=False,
                 output_router_logits=False,
-                use_cache=use_cache,
+                use_cache=True,
             )
             target = outputs.logits
         finally:
             # Always remove hooks to prevent memory leaks or side effects on subsequent calls
             for handle in handles:
                 handle.remove()
+            if kv_cache_handle is not None:
+                kv_cache_handle.remove()
 
         # Verify we captured the expected number of layers
         if len(captured_states) != len(target_indices):
@@ -250,19 +287,33 @@ class HFEagle3TargetModel(Eagle3TargetModel):
         input_ids = padding(input_ids, left=False)
         loss_mask = loss_mask[..., None].to(target.device)
 
+        # Extract KV cache from the captured data (using hook)
         kv_cache = None
         if self.kv_cache_layer_id is not None:
-            past_key_values = outputs.past_key_values
-            if past_key_values is None:
-                raise RuntimeError("Target model did not return past_key_values")
-            layer_id = self.kv_cache_layer_id
-            if layer_id < 0:
-                layer_id += len(past_key_values)
-            if layer_id < 0 or layer_id >= len(past_key_values):
-                raise ValueError(
-                    f"kv_cache_layer_id {self.kv_cache_layer_id} is out of range for {len(past_key_values)} layers"
-                )
-            kv_cache = past_key_values[layer_id]
+            # Compute the actual layer id (handle negative indices)
+            actual_layer_id = self.kv_cache_layer_id
+            if actual_layer_id < 0:
+                actual_layer_id += len(layers)
+
+            # Try to get KV cache from hook capture first
+            if actual_layer_id in self._kv_cache_capture:
+                kv_cache = self._kv_cache_capture[actual_layer_id]
+            else:
+                # Fallback: try to get from outputs.past_key_values
+                past_key_values = outputs.past_key_values
+                if past_key_values is None:
+                    raise RuntimeError(
+                        "Target model did not return past_key_values and hook did not capture KV cache"
+                    )
+                layer_id = self.kv_cache_layer_id
+                if layer_id < 0:
+                    layer_id += len(past_key_values)
+                if layer_id < 0 or layer_id >= len(past_key_values):
+                    raise ValueError(
+                        f"kv_cache_layer_id {self.kv_cache_layer_id} is out of range for {len(past_key_values)} layers"
+                    )
+                kv_cache = past_key_values[layer_id]
+                # print("kv", kv_cache[0].shape, kv_cache[1].shape)
 
         return Eagle3TargetOutput(
             hidden_states=hidden_states,

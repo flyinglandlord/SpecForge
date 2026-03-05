@@ -693,6 +693,7 @@ class Model(nn.Module):
         # When using target_kv, copy it as initial past_key_values (chain-based, no stable_kv)
         if target_kv is not None:
             past_key_values = target_kv
+            print(past_key_values[0].shape)
             out_hidden, past_key_values = self(hidden_states, input_ids=input_ids,
                                                past_key_values=past_key_values, use_cache=True)
             # Do NOT maintain stable_kv when using target_kv mode
@@ -733,6 +734,8 @@ class Model(nn.Module):
             self.tree_mask = tree_mask
             position_ids = len_posi + self.position_ids
             # with Timer("draft one"):
+            print(past_key_values[0].shape)
+            print(input_ids)
             out_hidden, past_key_values = self(input_hidden, input_ids=input_ids, past_key_values=past_key_values,
                                                position_ids=position_ids, use_cache=True)
             len_posi += 1
