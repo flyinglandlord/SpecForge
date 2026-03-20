@@ -100,35 +100,35 @@ def fully_exit_hook(hook_state):
 model_device = "cuda:4"
 baseline_model_device = "cuda:5"
 
-depth = 7
+depth = 4
 base_model_path = "/data/chenjunyi/models/qwen3-8b"
 baseline_EAGLE_model_path = "/data/chenjunyi/models/qwen3-8b-eagle3"
-EAGLE_model_path = "/data/chenjunyi/project/SpecForge/outputs/qwen3-8b-kv-reuse-eagle3-sharegpt/epoch_4_step_65000"
-model = EaModel.from_pretrained(
-    base_model_path=base_model_path,
-    ea_model_path=EAGLE_model_path,
-    torch_dtype=torch.float16,
-    low_cpu_mem_usage=True,
-    device_map=model_device,
-    total_token=depth+1,
-    depth=depth,
-    top_k=1,
-    use_eagle3=True,
-)
-
-# baseline_model = EaModel.from_pretrained(
+EAGLE_model_path = "/data/chenjunyi/project/SpecForge/outputs/qwen3-8b-eagle3-dynamic-loss-weight-sharegpt-full-freeze-vocab/epoch_7_step_115000"
+# model = EaModel.from_pretrained(
 #     base_model_path=base_model_path,
-#     ea_model_path=baseline_EAGLE_model_path,
+#     ea_model_path=EAGLE_model_path,
 #     torch_dtype=torch.float16,
 #     low_cpu_mem_usage=True,
-#     device_map=baseline_model_device,
+#     device_map=model_device,
 #     total_token=depth+1,
 #     depth=depth,
 #     top_k=1,
 #     use_eagle3=True,
 # )
+
+baseline_model = EaModel.from_pretrained(
+    base_model_path=base_model_path,
+    ea_model_path=baseline_EAGLE_model_path,
+    torch_dtype=torch.float16,
+    low_cpu_mem_usage=True,
+    device_map=baseline_model_device,
+    total_token=depth+1,
+    depth=depth,
+    top_k=1,
+    use_eagle3=True,
+)
 tokenizer = AutoTokenizer.from_pretrained(base_model_path, use_fast=False)
-model.eval()
+# model.eval()
 
 prompt = "Complete the code I provided.from typing import List\n\n\ndef filter_by_substring(strings: List[str], substring: str) -> List[str]:\n    \"\"\" Filter an input list of strings only for ones that contain given substring\n    >>> filter_by_substring([], 'a')\n    []\n    >>> filter_by_substring(['abc', 'bacd', 'cde', 'array'], 'a')\n    ['abc', 'bacd', 'array']\n    \"\"\"\n"
 messages = [
@@ -141,6 +141,8 @@ text = tokenizer.apply_chat_template(
     add_generation_prompt=True,
     enable_thinking=False
 )
+
+text="San Francisco is a"
 model_inputs = tokenizer([text], return_tensors="pt").to("cuda")
 
 input_ids = model_inputs["input_ids"]
@@ -148,29 +150,29 @@ prompt_len = input_ids.shape[1]
 
 max_new_tokens = 2048
 
-# Generate with early exit hook and collect statistics
-output_ids, stats = model.eagenerate_with_early_exit_hook(
-    input_ids=input_ids.to(model_device),
-    log=True,  # Important: set log=True to get statistics
-    max_new_tokens=max_new_tokens,
-    top_k=1,
-    early_exit_hook=mtp_sampling_early_exit_hook,
-    use_target_kv=True,
-)
-
-print(tokenizer.decode(output_ids[0], skip_special_tokens=True))
-
-# baseline_output_ids, stats_baseline = baseline_model.eagenerate_with_early_exit_hook(
-#     input_ids=input_ids.to(baseline_model_device),
-#     log=True,
+# # Generate with early exit hook and collect statistics
+# output_ids, stats = model.eagenerate_with_early_exit_hook(
+#     input_ids=input_ids.to(model_device),
+#     log=True,  # Important: set log=True to get statistics
 #     max_new_tokens=max_new_tokens,
 #     top_k=1,
-#     early_exit_hook=baseline_sampling_early_exit_hook,  # No early exit
+#     early_exit_hook=fully_exit_hook,
+#     # use_target_kv=True,
 # )
 
-# print(tokenizer.decode(baseline_output_ids[0], skip_special_tokens=True))
+# print(tokenizer.decode(output_ids[0], skip_special_tokens=True))
 
-# # Compare the average accepted lengths
+baseline_output_ids, stats_baseline = baseline_model.eagenerate_with_early_exit_hook(
+    input_ids=input_ids.to(baseline_model_device),
+    log=True,
+    max_new_tokens=1,
+    top_k=1,
+    early_exit_hook=fully_exit_hook,  # No early exit
+)
+
+print(tokenizer.decode(baseline_output_ids[0], skip_special_tokens=True))
+
+# # # Compare the average accepted lengths
 # avg_accepted_length = np.mean(stats['true_accept_lengths'])
 # avg_accepted_length_baseline = np.mean(stats_baseline['true_accept_lengths'])
 # print(f"Average accepted length (dynamic EAGLE): {avg_accepted_length}")

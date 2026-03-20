@@ -166,7 +166,7 @@ def run_one_sample(
         log=True,
         max_new_tokens=max_new_tokens,
         top_k=1,
-        early_exit_hook=baseline_sampling_early_exit_hook,
+        early_exit_hook=fully_exit_hook,
     )
 
     b_ids = baseline_output_ids[0].tolist()
@@ -290,8 +290,8 @@ def main():
     #baseline_eagle_path = "/data/chenjunyi/project/SpecForge/outputs/qwen3-8b-eagle3-dynamic-sharegpt-top-p-renorm/epoch_9_step_150840"
     #dynamic_eagle_path = "/data/chenjunyi/project/SpecForge/outputs/qwen3-8b-eagle3-dynamic-sharegpt-top-p-renorm/epoch_9_step_150840"
 
-    baseline_eagle_path = "/data/chenjunyi/project/SpecForge/outputs/qwen3-8b-eagle3-dynamic-sharegpt-full-freeze-vocab/epoch_9_step_150840"
-    dynamic_eagle_path = "/data/chenjunyi/project/SpecForge/outputs/qwen3-8b-eagle3-dynamic-sharegpt-full-freeze-vocab/epoch_9_step_150840"
+    baseline_eagle_path = "/data/chenjunyi/models/qwen3-8b-eagle3"
+    dynamic_eagle_path = "/data/chenjunyi/project/SpecForge/outputs/qwen3-8b-eagle3-dynamic-loss-weight-sharegpt-full-freeze-vocab/epoch_7_step_115000"
 
     # dynamic_eagle_path = "/data/chenjunyi/project/SpecForge/outputs/qwen3-8b-eagle3-relative-idk-dynamic-sharegpt/epoch_9_step_145000"
     # dynamic_eagle_path = "/data/chenjunyi/project/SpecForge/outputs/qwen3-8b-eagle3-newloss0131-dynamic-sharegpt/epoch_9_step_150840"

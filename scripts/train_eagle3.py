@@ -453,12 +453,7 @@ def build_dataloaders(
     is_online = (
         args.train_data_path is not None and args.train_hidden_states_path is None
     )
-
-    # if args.ttt_length != 1:
-    #     print_with_rank(
-    #         f"TTT is disabled; overriding ttt_length {args.ttt_length} -> 1"
-    #     )
-    #     args.ttt_length = 1
+    
     with rank_0_priority():
         train_eagle3_dataset = build_eagle3_dataset(
             dataset=train_dataset,
